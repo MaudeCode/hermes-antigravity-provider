@@ -569,3 +569,23 @@ def test_pidfd_guard_distinguishes_unsupported_runtime_from_real_failures(monkey
     with pytest.raises(OSError) as exc_info:
         _require_working_pidfd_open()
     assert exc_info.value.errno == errno.EINVAL
+
+
+def test_warm_pool_module_seam_shares_state_and_honors_client_monkeypatches(
+    monkeypatch,
+) -> None:
+    module = _load_module("agy_client_warm_seam")
+    warm_mod = module._warm_pool_mod
+    assert module._warm_pool is warm_mod._warm_pool
+    assert module._warm_pool_lock is warm_mod._warm_pool_lock
+    assert module._shutdown_warm_pool is warm_mod._shutdown_warm_pool
+    assert module._terminate_acp_tree is warm_mod._terminate_acp_tree
+    assert module._terminate_parked is warm_mod._terminate_parked
+    assert module._drain_parked_inbox is warm_mod._drain_parked_inbox
+
+    monkeypatch.setattr(module, "_WARM_IDLE_TTL_SECONDS", 12.5)
+    monkeypatch.setattr(module, "_WARM_POOL_MAX_PER_KEY", 4)
+    monkeypatch.setattr(module, "_WARM_POOL_MAX_TOTAL", 9)
+    assert module._effective_warm_idle_ttl() == 12.5
+    assert module._effective_warm_max_per_key() == 4
+    assert module._effective_warm_max_total() == 9

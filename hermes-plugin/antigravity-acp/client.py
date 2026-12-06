@@ -67,8 +67,24 @@ from . import cgroup_containment
 from .process_teardown import (
     proc_dead_unreaped,
     proc_exit_status_unreaped,
-    terminate_contained_tree,
-    terminate_process_tree,
+)
+from .replay import warm_pool as _warm_pool_mod
+from .replay.warm_pool import (
+    _INITIAL_WARM_IDLE_TTL_SECONDS,
+    _INITIAL_WARM_POOL_MAX_PER_KEY,
+    _INITIAL_WARM_POOL_MAX_TOTAL,
+    _WARM_IDLE_TTL_SECONDS,
+    _WARM_POOL_MAX_PER_KEY,
+    _WARM_POOL_MAX_TOTAL,
+    _drain_parked_inbox as _drain_parked_inbox,
+    _shutdown_warm_pool as _shutdown_warm_pool,
+    _terminate_acp_tree,
+    _terminate_parked as _terminate_parked,
+    _warm_idle_ttl_seconds as _warm_idle_ttl_seconds,
+    _warm_pool as _warm_pool,
+    _warm_pool_lock as _warm_pool_lock,
+    _warm_pool_max_per_key as _warm_pool_max_per_key,
+    _warm_pool_max_total as _warm_pool_max_total,
 )
 from .request_trace import get_tracer, silence_seconds
 from .bridge import (
@@ -3849,145 +3865,35 @@ POSTPROCESSING_POLICY_LLM_BACKEND = "llm_backend"
 POSTPROCESSING_POLICIES = (POSTPROCESSING_POLICY_AGENT, POSTPROCESSING_POLICY_LLM_BACKEND)
 
 
-# --- Warm process pool ---------------------------------------------------
-# The ACP protocol's intended topology is a persistent server: one
-# ``initialize`` handshake followed by many ``session/new`` round-trips on
-# the same stdio connection (verified against the official 1.4.4 server:
-# three distinct sessionIds on one process, 0.55-1.48s each).  The
-# historical default spawned one short-lived child per session, paying a
-# full cold start of the official binary inside every TTFT — seconds on
-# warm Linux, 10s+ on a cold Windows ARM64 laptop.  A finished session's
-# process is parked here and reused by the next session with the same
-# launch identity until an idle TTL expires.  Parked processes are outside
-# ``_active_processes`` so ``close()`` never kills them; ``atexit``, the
-# idle TTL, the per-key pool cap, and the process-wide pool cap bound their
-# lifetime instead.
-def _warm_idle_ttl_seconds() -> float:
-    return _plugin_config.resolve_float(
-        "warm_ttl_seconds",
-        "HERMES_ANTIGRAVITY_ACP_WARM_TTL_SECONDS",
-        30.0,
-        minimum=0.0,
-    )
-
-
-def _warm_pool_max_per_key() -> int:
-    return _plugin_config.resolve_int(
-        "warm_max_per_key",
-        "HERMES_ANTIGRAVITY_ACP_WARM_MAX_PER_KEY",
-        2,
-        minimum=0,
-    )
-
-
-def _warm_pool_max_total() -> int:
-    return _plugin_config.resolve_int(
-        "warm_max_total",
-        "HERMES_ANTIGRAVITY_ACP_WARM_MAX_TOTAL",
-        6,
-        minimum=0,
-    )
-
-
-_WARM_IDLE_TTL_SECONDS = _warm_idle_ttl_seconds()
-_WARM_POOL_MAX_PER_KEY = _warm_pool_max_per_key()
-_WARM_POOL_MAX_TOTAL = _warm_pool_max_total()
-_INITIAL_WARM_IDLE_TTL_SECONDS = _WARM_IDLE_TTL_SECONDS
-_INITIAL_WARM_POOL_MAX_PER_KEY = _WARM_POOL_MAX_PER_KEY
-_INITIAL_WARM_POOL_MAX_TOTAL = _WARM_POOL_MAX_TOTAL
-
-
+# --- Warm process pool (delegated to .replay.warm_pool, issue #164) ------
+# Module-level state/constants/teardown helpers are re-exported from
+# ``.replay.warm_pool``; the ``_effective_warm_*`` helpers preserve monkeypatch
+# overrides applied directly on this module by existing tests.
 def _effective_warm_idle_ttl() -> float:
     if _WARM_IDLE_TTL_SECONDS != _INITIAL_WARM_IDLE_TTL_SECONDS:
         return max(0.0, float(_WARM_IDLE_TTL_SECONDS))
-    return _warm_idle_ttl_seconds()
+    return _warm_pool_mod._effective_warm_idle_ttl()
 
 
 def _effective_warm_max_per_key() -> int:
     if _WARM_POOL_MAX_PER_KEY != _INITIAL_WARM_POOL_MAX_PER_KEY:
         return max(0, int(_WARM_POOL_MAX_PER_KEY))
-    return _warm_pool_max_per_key()
+    return _warm_pool_mod._effective_warm_max_per_key()
 
 
 def _effective_warm_max_total() -> int:
     if _WARM_POOL_MAX_TOTAL != _INITIAL_WARM_POOL_MAX_TOTAL:
         return max(0, int(_WARM_POOL_MAX_TOTAL))
-    return _warm_pool_max_total()
-_warm_pool_lock = threading.Lock()
-# key: (command, args tuple, cwd, affinity key) -> list of parked entries.
-# entry: {proc, inbox, stderr_tail, stderr_reader, next_id, idle_since, key}
-_warm_pool: dict[tuple[str, tuple[str, ...], str, str, str], list[dict[str, Any]]] = {}
-_warm_pool_atexit_armed = False
-
-
-def _terminate_acp_tree(proc: subprocess.Popen[str], *, graceful_stdin: bool = False) -> None:
-    """Single teardown dispatch for every plugin-managed ACP child.
-
-    A spawn whose cgroup containment was CONFIRMED at spawn time (issue #25)
-    takes the cgroup ladder — the only ladder that reaches ``setsid``-escaped
-    descendants; every other process keeps the legacy group/taskkill ladder
-    unchanged.  A containment whose ownership proof is lost mid-teardown
-    degrades to UNVERIFIED inside the ladder; it is never promoted.
-    """
-    containment = cgroup_containment.of(proc)
-    if containment is not None:
-        terminate_contained_tree(proc, containment, graceful_stdin=graceful_stdin)
-    else:
-        terminate_process_tree(proc, graceful_stdin=graceful_stdin)
-
-
-def _terminate_parked(proc: subprocess.Popen[str]) -> None:
-    # A parked process has no active writer, so the cooperative stdin-EOF
-    # shutdown is safe here; the tree escalation guarantees a parked mux never
-    # leaves its bound official-server child behind (issue #23 P1 review).
-    _terminate_acp_tree(proc, graceful_stdin=True)
-
-
-def _shutdown_warm_pool() -> None:
-    with _warm_pool_lock:
-        pools = list(_warm_pool.values())
-        _warm_pool.clear()
-    for entries in pools:
-        for entry in entries:
-            _terminate_parked(entry["proc"])
+    return _warm_pool_mod._effective_warm_max_total()
 
 
 def _sweep_warm_pool_locked(
     now: float, victims: list[dict[str, Any]]
 ) -> None:
     """Evict dead and TTL-expired entries across all pool keys and remove empty buckets."""
-    idle_ttl = _effective_warm_idle_ttl()
-    for pool_key, entries in list(_warm_pool.items()):
-        kept: list[dict[str, Any]] = []
-        for parked in entries:
-            # Non-reaping liveness (issue #25): a dead leader must reach
-            # terminate_process_tree UNREAPED so its owned group can
-            # still be captured and swept.
-            if proc_dead_unreaped(parked["proc"]) or (
-                now - parked["idle_since"] > idle_ttl
-            ):
-                victims.append(parked)
-            else:
-                kept.append(parked)
-        if kept:
-            _warm_pool[pool_key] = kept
-        else:
-            _warm_pool.pop(pool_key, None)
-
-
-def _drain_parked_inbox(inbox: queue.Queue) -> None:
-    """Discard late lines from the previous session on this connection.
-
-    A parked server may still emit trailing notifications/responses after a
-    session ends; they must never reach the next session's request loop.
-    Drain until the pipe is quiet for 200ms (bounded to 1s total).
-    """
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        try:
-            inbox.get(timeout=0.2)
-        except queue.Empty:
-            return
+    _warm_pool_mod._sweep_warm_pool_locked(
+        now, victims, idle_ttl=_effective_warm_idle_ttl()
+    )
 
 
 # Stage tracing (issue #26, independent review item 1): the request key is
@@ -4242,88 +4148,40 @@ class AntigravityACPClient:
             affinity_key,
             norm_model,
         )
-        now = time.monotonic()
-        chosen: dict[str, Any] | None = None
-        victims: list[dict[str, Any]] = []
-        current_pin: str | None = None
-        with _warm_pool_lock:
-            kept: list[dict[str, Any]] = []
-            for entry in _warm_pool.get(key, []):
-                # Non-reaping liveness (issue #25): a dead leader must reach
-                # terminate_process_tree UNREAPED so its owned group can
-                # still be captured and swept.
-                dead = proc_dead_unreaped(entry["proc"])
-                expired = now - entry["idle_since"] > _effective_warm_idle_ttl()
-                if dead or expired:
-                    victims.append(entry)
-                    continue
-                if chosen is None:
-                    if current_pin is None:
-                        current_pin = _read_par_pin() or ""
-                    if str(entry.get("par_pin") or "") == current_pin:
-                        chosen = entry
-                        continue
-                kept.append(entry)
-            if kept:
-                _warm_pool[key] = kept
-            else:
-                _warm_pool.pop(key, None)
-        for victim in victims:
-            _terminate_parked(victim["proc"])
-        if chosen is None:
-            return None
-        with self._active_process_lock:
-            self._active_processes.add(chosen["proc"])
-            self.is_closed = False
-        _drain_parked_inbox(chosen["inbox"])
-        return chosen
+
+        def _claim_active(entry: dict[str, Any]) -> None:
+            with self._active_process_lock:
+                self._active_processes.add(entry["proc"])
+                self.is_closed = False
+
+        return _warm_pool_mod.warm_acquire(
+            key,
+            read_par_pin=_read_par_pin,
+            idle_ttl=_effective_warm_idle_ttl(),
+            is_dead=proc_dead_unreaped,
+            on_chosen=_claim_active,
+        )
 
     def _warm_park(self, entry: dict[str, Any]) -> None:
-        global _warm_pool_atexit_armed
         if proc_dead_unreaped(entry["proc"]):
             # The child died between the last request and release; never
             # park a corpse.  Handed off UNREAPED (issue #25) so the
             # teardown can still capture group ownership and sweep.
             self._release_process(entry["proc"])
             return
-        now = time.monotonic()
-        entry["idle_since"] = now
-        with self._active_process_lock:
-            self._active_processes.discard(entry["proc"])
-        victims: list[dict[str, Any]] = []
-        with _warm_pool_lock:
-            _sweep_warm_pool_locked(now, victims)
-            bucket = _warm_pool.setdefault(entry["key"], [])
-            bucket.append(entry)
-            max_per_key = _effective_warm_max_per_key()
-            while len(bucket) > max_per_key:
-                oldest_idx = min(
-                    range(len(bucket)), key=lambda i: bucket[i]["idle_since"]
-                )
-                victims.append(bucket.pop(oldest_idx))
-            if not bucket:
-                _warm_pool.pop(entry["key"], None)
-            max_total = _effective_warm_max_total()
-            total_parked = sum(len(entries) for entries in _warm_pool.values())
-            while total_parked > max_total:
-                oldest_key, oldest_idx, _ = min(
-                    (
-                        (pool_key, idx, parked["idle_since"])
-                        for pool_key, entries in _warm_pool.items()
-                        for idx, parked in enumerate(entries)
-                    ),
-                    key=lambda item: item[2],
-                )
-                oldest_bucket = _warm_pool[oldest_key]
-                victims.append(oldest_bucket.pop(oldest_idx))
-                if not oldest_bucket:
-                    _warm_pool.pop(oldest_key, None)
-                total_parked -= 1
-            if _warm_pool and not _warm_pool_atexit_armed:
-                atexit.register(_shutdown_warm_pool)
-                _warm_pool_atexit_armed = True
-        for victim in victims:
-            _terminate_parked(victim["proc"])
+
+        def _discard_active(proc: subprocess.Popen[str]) -> None:
+            with self._active_process_lock:
+                self._active_processes.discard(proc)
+
+        _warm_pool_mod.warm_park(
+            entry,
+            release_process=self._release_process,
+            on_before_park=_discard_active,
+            idle_ttl=_effective_warm_idle_ttl(),
+            max_per_key=_effective_warm_max_per_key(),
+            max_total=_effective_warm_max_total(),
+        )
 
     def close(self) -> None:
         with self._active_process_lock:

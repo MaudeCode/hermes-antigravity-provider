@@ -101,6 +101,9 @@ REQUIRED = (
     # Durable per-session usage totals + drop counters shared by BOTH engines
     # (issue #124: the parked engine had no durable usage writer).
     "parked/usage_store.py",
+    # Replay-engine submodules (issue #164).
+    "replay/__init__.py",
+    "replay/warm_pool.py",
 )
 # Provider-tree byte sets this installer verifiably shipped before the
 # provenance marker existed (sha256 of each managed file at that release).

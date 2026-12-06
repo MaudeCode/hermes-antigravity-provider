@@ -147,6 +147,9 @@ PUBLIC_PROVIDER_FILES = frozenset(
         "parked/usage_contract.py",
         # Durable per-session usage writer shared by BOTH engines (issue #124).
         "parked/usage_store.py",
+        # Replay-engine submodules (issue #164).
+        "replay/__init__.py",
+        "replay/warm_pool.py",
     }
 )
 PUBLIC_CLOSURE_FILES = frozenset(

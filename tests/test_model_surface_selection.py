@@ -503,3 +503,40 @@ def test_resumed_unreported_reselection_refusal_stays_fail_closed(
     assert [row["method"] for row in _resume_rows(rec)] == [
         "session/resume", "session/set_model",
     ]
+
+
+def test_model_surface_client_reexports_and_monkeypatch_seam(monkeypatch, tmp_path) -> None:
+    record = tmp_path / "selections.jsonl"
+    module, client = _load_client(
+        monkeypatch, args=_fake_server(tmp_path, mode="dual", record_path=record),
+        cwd=str(tmp_path),
+    )
+    client_mod = importlib.import_module(module.__name__ + ".client")
+    surface_mod = importlib.import_module(module.__name__ + ".replay.model_surface")
+    for name in (
+        "_desired_thinking_level",
+        "_thinking_level_selection",
+        "_thinking_level_config_option",
+        "_model_config_options",
+        "_model_config_option",
+        "_legacy_session_model_ids",
+        "_session_model_ids",
+        "_model_selection_request",
+        "_session_current_model",
+        "_mux_model_env_value",
+    ):
+        assert getattr(client_mod, name) is getattr(surface_mod, name)
+
+    monkeypatch.setattr(client_mod, "_desired_thinking_level", lambda _effort: ("low", "monkeypatch"))
+    client.chat.completions.create(
+        model="fake-model-b",
+        messages=[{"role": "user", "content": "hi"}],
+        timeout=10,
+    )
+    rows = _selections(record)
+    assert any(
+        row["method"] == "session/set_config_option"
+        and row["params"].get("configId") == "thinking_level"
+        and row["params"].get("value") == "low"
+        for row in rows
+    ), f"monkeypatching client._desired_thinking_level had no effect: {rows}"

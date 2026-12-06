@@ -67,6 +67,8 @@ CANONICAL_PROVIDER_FILES = {
     "parked/usage_store.py",
     # Replay-engine submodules (issue #164).
     "replay/__init__.py",
+    "replay/model_surface.py",
+    "replay/stderr_classifier.py",
     "replay/warm_pool.py",
 }
 
@@ -114,7 +116,7 @@ def _personal_ops_tokens():
 def test_canonical_fileset_witness_matches_deployer_contract() -> None:
     deploy = _deploy()
     assert set(deploy.REQUIRED) == CANONICAL_PROVIDER_FILES
-    assert len(deploy.REQUIRED) == 27
+    assert len(deploy.REQUIRED) == 29
 
 
 _PROVIDER_PREFIX = "hermes-plugin/antigravity-acp/"

@@ -361,3 +361,22 @@ def test_mux_error_stderr_still_quarantines(tmp_path, entry):
     # Redaction contract: the raw line is never echoed into the state detail
     # beyond the redacted form, and the credential-shape scrub is untouched.
     assert "ya29." not in json.dumps(record)
+
+
+def test_replay_stderr_classifier_reexports_from_submodule():
+    replay, _parked, _mux = _surfaces()
+    pkg_name = replay.__name__.rsplit(".", 1)[0]
+    stderr_mod = importlib.import_module(f"{pkg_name}.replay.stderr_classifier")
+    for name in (
+        "_RATE_LIMIT_RE",
+        "_AUTH_RE",
+        "_MODEL_UNSUPPORTED_RE",
+        "_GLOG_INFO_RE",
+        "_is_glog_info_line",
+        "_acp_stderr_retry_class",
+        "_acp_stderr_diagnostic",
+        "_redact_acp_error_detail",
+        "_AcpEarlyExitError",
+        "_is_failover_error",
+    ):
+        assert getattr(replay, name) is getattr(stderr_mod, name)

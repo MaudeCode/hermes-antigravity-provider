@@ -2416,7 +2416,7 @@ def test_acp_transport_client_reexports_and_monkeypatch_seams(monkeypatch, tmp_p
         def wait(self, timeout=None):
             return 0
 
-    monkeypatch.setattr(client_module, "_build_subprocess_env", lambda: {"PATH": "/bin", "SEAM": "ok"})
+    monkeypatch.setattr(client_module, "_build_subprocess_env", lambda **kwargs: {"PATH": "/bin", "SEAM": "ok"})
     monkeypatch.setattr(client_module, "_read_par_pin", lambda: str(par_file))
     monkeypatch.setattr(client_module, "_windows_hide_flags", lambda: 0x1234)
     monkeypatch.setattr(

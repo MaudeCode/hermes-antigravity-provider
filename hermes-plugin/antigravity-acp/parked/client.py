@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,8 +15,9 @@ from typing import Any
 from . import plugin_config as _plugin_config
 from ._hermes_seam import _conversation_affinity, _DualModeCompletionCreate, completion_to_stream_chunks
 from ._upstream import (
+    _acp_launch_is_mux,
     _build_subprocess_env,
-    _configured_isolated_home,
+    _resolve_isolated_home,
     build_hermes_subprocess_env,
     get_hermes_home,
     hermes_runtime_present,
@@ -81,15 +82,30 @@ def _default_command(source_env: Mapping[str, str] | None = None) -> tuple[str, 
     return (_configured_command(source_env) or _default_official_command()), []
 
 
-def _capture_turn_env() -> tuple[dict[str, str], str, str, dict[str, str]]:
-    """Capture profile-scoped raw env, owner home, isolated home, and filtered child env
-    on the active turn thread before handing off to any opener thread."""
+def _profile_raw_env() -> dict[str, str]:
+    """Profile-scoped raw env: Hermes' policy result, else the process env."""
     hermes_env = build_hermes_subprocess_env()
-    raw_env = hermes_env if hermes_env is not None else dict(os.environ)
+    return hermes_env if hermes_env is not None else dict(os.environ)
+
+
+def _capture_turn_env(
+    command: str = "",
+    args: Sequence[str] = (),
+    raw_env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], str, str, dict[str, str]]:
+    """Capture profile-scoped raw env, owner home, isolated home, and filtered child env
+    on the active turn thread before handing off to any opener thread.
+
+    *command*/*args* name the eventual launch target so the isolated-home policy
+    (issue #182) can bypass isolation for mux entry points; *raw_env* accepts the
+    caller's already-resolved profile env to avoid a second policy call.
+    """
+    resolved_raw = dict(raw_env) if raw_env is not None else _profile_raw_env()
     owner_home = str(get_hermes_home().resolve()) if hermes_runtime_present() else ""
-    isolated_home = _configured_isolated_home(raw_env) or ""
-    child_env = _build_subprocess_env(raw_env=raw_env)
-    return raw_env, owner_home, isolated_home, child_env
+    launch_is_mux = _acp_launch_is_mux(command, args) if command else False
+    isolated_home = _resolve_isolated_home(resolved_raw, launch_is_mux=launch_is_mux) or ""
+    child_env = _build_subprocess_env(raw_env=resolved_raw, launch_is_mux=launch_is_mux)
+    return resolved_raw, owner_home, isolated_home, child_env
 
 
 def _mux_model_env_value(model: str | None) -> str:
@@ -168,7 +184,12 @@ def _registry(
     resolved_iso = (
         isolated_home
         if isolated_home is not None
-        else (_configured_isolated_home(source_env) or "")
+        else (
+            _resolve_isolated_home(
+                source_env, launch_is_mux=_acp_launch_is_mux(command, args)
+            )
+            or ""
+        )
     )
     key = (resolved_owner, resolved_iso, command, tuple(args))
     with _registries_lock:
@@ -255,8 +276,11 @@ class AntigravityAcpMcpClient:
                                 tools: list[dict[str, Any]] | None = None, stream: bool = False,
                                 reasoning_effort: Any = None, **_: Any) -> Any:
         messages = list(messages or [])
-        raw_env, owner_home, isolated_home, child_env = _capture_turn_env()
+        raw_env = _profile_raw_env()
         command = _configured_command(raw_env) or self._command
+        raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
+            command=command, args=self._args, raw_env=raw_env
+        )
         registry = _registry(
             command,
             self._args,

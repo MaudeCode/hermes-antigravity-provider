@@ -71,6 +71,24 @@ and marked as not observed here — never guessed.
   values — not
   Google credentials — and the child gets no general environment inheritance
   beyond the allowlist.
+- **Isolated home routing (default on, issue #182):** non-mux ACP subprocesses
+  run with `HOME` pointed at a plugin-managed home directory and `GEMINI_HOME`
+  at `<isolated-home>/.gemini`, applied after the Hermes HOME/scratch policy on
+  purpose (the routing overrides container `home-mode=auto` by design).
+  Hermes runtime root: `<HERMES_HOME>/plugin-data/antigravity-acp/isolated-home`;
+  standalone root: `${XDG_STATE_HOME:-~/.local/state}/hermes-antigravity-acp/isolated-home`.
+  The home is created `0700` and starts empty: the plugin never reads, copies,
+  or seeds vendor credential files into it (section 7), so the first turn
+  requires one attended `login.py` re-login into the resolved home. Mux
+  entry-point launches bypass the routing automatically (the mux owns
+  per-account lane homes and flock leases), and an explicit
+  `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME=<path>` combined with a mux launch
+  fails closed. `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME=0` (also `false`/`off`/
+  `disabled`, case-insensitive) is the immediate rollback: subprocesses keep
+  the resolved user home. This routing is an environment-variable decision by
+  the plugin, not a boundary around the subprocess itself; there is no
+  filesystem sandbox for it, and its direct file operations are neither
+  claimed nor excluded here.
 - **Installer** writes are limited to: the versioned server under
   `~/.local/opt/antigravity-acp/`, the managed launcher in `~/.local/bin/`,
   the provider tree under the selected Hermes home, and backups under
@@ -96,6 +114,7 @@ and marked as not observed here — never guessed.
 | `~/.hermes/cache/acp-cwd/` | One empty dedicated working directory per Parked-MCP conversation (`acp-mcp-cwd-*`): the ACP subprocess cwd and its `session/new` workspace. Created when the conversation starts, removed when it closes, and recreated on demand if it is removed externally | 0700, empty by design, and outside the pruned `cache/scratch` tree, so host idle-pruning neither deletes a live conversation's directory nor signals the subprocess rooted in it (issue #170). A directory orphaned by a crashed host process is not swept automatically |
 | Provider tree + `install-provenance.json` | The canonical managed plugin file set (`scripts/deploy_hermes_profiles.py`) plus ownership metadata | Ownership refusal protects foreign/catalog trees (`docs/quick-start.md`) |
 | `~/.local/opt/antigravity-acp/<version>/` | Google's versioned server files as distributed | Managed by the installer; uninstall removes only these plus the managed launcher |
+| `<isolated-home>/.gemini/` (default-on isolated home, issue #182) | Vendor-runtime state under the plugin-managed home directory: `GEMINI.md`, global skills/rules, and native session stores (`conversations/`, `brain/`) | Created `0700` by the plugin and starts empty; contents are vendor-owned and never read, copied, or collected by the plugin. Accumulation cleanup is the operator's responsibility — the opt-in native GC does not target this home; a container/image rebuild that discards it requires the one-time re-login again |
 
 Google's own sign-in/session state lives wherever Google's runtime stores it
 under your user account — managed by the vendor, not by this plugin. A resumed
@@ -436,6 +455,12 @@ gone; nothing here pretends to roll them back.
 ## 7. What is deliberately NOT collected or supported
 
 - No credential storage, no token extraction, no cookie/keystore access.
+- No credential copying into the default isolated home: it starts empty, and
+  vendor token stores (`~/.gemini/antigravity-acp/acp_token.json`,
+  `settings.json`, Keychain entries) are never read or seeded into it. The
+  one-time attended `login.py` re-login into the resolved isolated home is the
+  only migration path — or the `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME=0`
+  opt-out, which keeps children on the resolved user home.
 - No `/quota` command (no vendor-sanctioned quota source exists).
 - No account selection or rotation in the default provider path. The optional
   MUX does perform multi-account selection; its use is subject to vendor terms.

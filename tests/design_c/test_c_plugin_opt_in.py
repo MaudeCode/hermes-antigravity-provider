@@ -125,6 +125,10 @@ def test_parked_engine_env_reads_stay_within_declared_surface() -> None:
         "HERMES_CRON_SESSION",
         "HERMES_HOME",
         "HOME",
+        # Standard XDG state base (issue #182): the standalone default
+        # isolated-home root resolver in the vendored _upstream.py; non-secret,
+        # already part of the ACP child env allowlist enumeration.
+        "XDG_STATE_HOME",
     }
     offenders: set[str] = set()
     for source in sorted(PLUGIN_DIR.glob("*.py")):

@@ -169,6 +169,10 @@ def test_no_secret_environment_reads_outside_declared_surface() -> None:
         "HERMES_CRON_SESSION",
         "HERMES_HOME",
         "HOME",
+        # Standard XDG state base (issue #182): the standalone default
+        # isolated-home root resolver; non-secret, already part of the
+        # ACP child env allowlist enumeration.
+        "XDG_STATE_HOME",
     }
     offenders: set[str] = set()
     for source in sorted(PLUGIN_DIR.glob("*.py")):

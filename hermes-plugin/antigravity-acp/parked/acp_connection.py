@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ._upstream import (
+    _acp_launch_is_mux,
     _acp_stderr_diagnostic,
     _acp_stderr_retry_class,
     _build_subprocess_env,
@@ -202,7 +203,12 @@ class AcpConnection:
     # -- lifecycle -----------------------------------------------------------------
 
     def start(self) -> None:
-        env = dict(self._base_env) if self._base_env is not None else _build_subprocess_env()
+        if self._base_env is not None:
+            env = dict(self._base_env)
+        else:
+            env = _build_subprocess_env(
+                launch_is_mux=_acp_launch_is_mux(self._argv[0], self._argv[1:])
+            )
         env.update(self._mux_env)
         popen_kwargs: dict[str, Any] = {
             "cwd": self._cwd,

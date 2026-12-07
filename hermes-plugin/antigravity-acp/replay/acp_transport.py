@@ -269,6 +269,9 @@ def _acp_child_env_filter(
 
 
 ISOLATED_HOME_ENV = "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME"
+# Explicit opt-out tokens of the three-mode policy (issue #182); compared
+# case-insensitively after stripping. Any other non-empty value is a path.
+_ISOLATED_HOME_OPT_OUT_VALUES = frozenset({"0", "false", "off", "disabled"})
 
 
 def _configured_isolated_home(source_env: Mapping[str, str] | None = None) -> str | None:
@@ -276,7 +279,10 @@ def _configured_isolated_home(source_env: Mapping[str, str] | None = None) -> st
 
     When *source_env* is explicitly provided (profile-scoped Hermes env), read
     ONLY from *source_env* so a sibling or launch profile's ``os.environ`` value
-    can never bleed in. Fails closed if configured to a relative or missing path.
+    can never bleed in. Fails closed if configured to a relative or missing
+    path. This is the explicit-path reader only: opt-out tokens and the
+    unset/empty default are decided by the three-mode policy in
+    ``_resolve_isolated_home`` (issue #182).
     """
     env_view = source_env if source_env is not None else os.environ
     raw = str(env_view.get(ISOLATED_HOME_ENV, "") or "").strip()
@@ -290,18 +296,86 @@ def _configured_isolated_home(source_env: Mapping[str, str] | None = None) -> st
     return str(candidate.resolve())
 
 
+def _default_isolated_home() -> str:
+    """Create and return the default isolated home for non-mux launches (issue #182).
+
+    Hermes runtime: ``<get_hermes_home()>/plugin-data/antigravity-acp/isolated-home``
+    (naturally per-profile under multiplexed gateways). Standalone:
+    ``${XDG_STATE_HOME:-~/.local/state}/hermes-antigravity-acp/isolated-home``.
+    The home is created ``0700`` and reused across launches. Vendor credential
+    files are never read or copied into it (docs/data-and-permissions.md
+    §2/§7); the first attended ``login.py`` run authenticates into it instead.
+    """
+    if hermes_runtime_present():
+        base = get_hermes_home() / "plugin-data" / "antigravity-acp" / "isolated-home"
+    else:
+        xdg_state = str(os.environ.get("XDG_STATE_HOME", "") or "").strip()
+        state_root = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+        base = state_root / "hermes-antigravity-acp" / "isolated-home"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        base.chmod(0o700)
+    except OSError as exc:
+        raise RuntimeError(
+            f"The default isolated home could not be created at {base}: {exc}. "
+            f"Fix the path or opt out with {ISOLATED_HOME_ENV}=0."
+        ) from exc
+    return str(base)
+
+
+def _resolve_isolated_home(
+    source_env: Mapping[str, str] | None = None, *, launch_is_mux: bool = False
+) -> str | None:
+    """Apply the three-mode ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`` policy (issue #182).
+
+    - Explicit opt-out (``0``, ``false``, ``off``, ``disabled`` — case-insensitive):
+      isolation off; the caller keeps ``_resolve_home_dir()`` (immediate rollback).
+    - Explicit absolute path: PR #179's fail-closed validation; combined with a
+      mux launch this fails closed with a clear error because the mux owns
+      per-account lane homes and flock leases.
+    - Unset/empty (default): a mux entry-point launch bypasses isolation
+      automatically (mux lane management is preserved); every other launch
+      gets the default isolated home created ``0700``.
+
+    Returns the directory to apply as the child ``HOME``, or None. Never reads
+    or copies vendor credential files.
+    """
+    env_view = source_env if source_env is not None else os.environ
+    raw = str(env_view.get(ISOLATED_HOME_ENV, "") or "").strip()
+    if not raw:
+        return None if launch_is_mux else _default_isolated_home()
+    if raw.lower() in _ISOLATED_HOME_OPT_OUT_VALUES:
+        return None
+    configured = _configured_isolated_home(source_env)
+    if launch_is_mux:
+        raise RuntimeError(
+            f"{ISOLATED_HOME_ENV} cannot be combined with a mux launch: the mux "
+            "owns per-account lane homes and flock leases, and an explicit "
+            "isolated home would collide with them. Unset "
+            f"{ISOLATED_HOME_ENV} (mux launches bypass isolation by default) "
+            "or launch the official server directly."
+        )
+    return configured
+
+
 def build_subprocess_env(
     raw_env: Mapping[str, str] | None = None,
     *,
     build_hermes_env_fn: Callable[[], dict[str, str] | None] = build_hermes_subprocess_env,
+    launch_is_mux: bool = False,
 ) -> dict[str, str]:
-    """Build the ACP child environment under the ACP minimum contract."""
+    """Build the ACP child environment under the ACP minimum contract.
+
+    *launch_is_mux* names whether the launch target is a mux entry point so
+    the isolated-home policy (issue #182) can bypass isolation for mux lane
+    management and fail closed on an explicit isolated home + mux conflict.
+    """
     if raw_env is not None:
         resolved_raw = dict(raw_env)
     else:
         hermes_env = build_hermes_env_fn()
         resolved_raw = hermes_env if hermes_env is not None else dict(os.environ)
-    isolated_home = _configured_isolated_home(resolved_raw)
+    isolated_home = _resolve_isolated_home(resolved_raw, launch_is_mux=launch_is_mux)
     child_home = isolated_home or _resolve_home_dir()
     env = _acp_child_env_filter(resolved_raw, profile_home=child_home)
     if hermes_runtime_present():
@@ -309,6 +383,8 @@ def build_subprocess_env(
     env["HOME"] = child_home
     apply_subprocess_home_env(env)
     if isolated_home is not None:
+        # Deliberately AFTER apply_subprocess_home_env: the isolated home
+        # overrides the container home-mode=auto policy on purpose (#182).
         env["HOME"] = isolated_home
         env["GEMINI_HOME"] = str(Path(isolated_home) / ".gemini")
     return env
@@ -322,11 +398,29 @@ _MUX_COMPONENT_BASENAME_RE = re.compile(r"(?:^|[-_])mux(?:\.py)?$", re.IGNORECAS
 
 
 def _acp_launch_is_mux(command: str, args: Sequence[str]) -> bool:
-    """True only when the launch target is named as a mux entry point."""
+    """True only when the launch target is named as a mux entry point.
+
+    Basename matching follows the mux packaging naming contract. A launch
+    path that is a symlink is resolved with ``Path.resolve()`` before the
+    basename check as well (issue #182), so a renamed symlink to a mux entry
+    point is detected as the same launch target. ``resolve()`` is non-strict:
+    a missing path keeps its own basename and never widens detection beyond
+    an existing symlink's target name.
+    """
 
     def _is_mux(name: object) -> bool:
-        base = str(name).replace("\\", "/").rsplit("/", 1)[-1]
-        return bool(_MUX_COMPONENT_BASENAME_RE.search(base))
+        text = str(name)
+        base = text.replace("\\", "/").rsplit("/", 1)[-1]
+        if _MUX_COMPONENT_BASENAME_RE.search(base):
+            return True
+        candidate = Path(text)
+        try:
+            if candidate.is_symlink():
+                resolved = candidate.resolve()
+                return bool(_MUX_COMPONENT_BASENAME_RE.search(resolved.name))
+        except (OSError, RuntimeError):
+            return False
+        return False
 
     if _is_mux(command):
         return True
@@ -1962,7 +2056,7 @@ def spawn_acp_process(
     active_process_lock: threading.Lock,
     active_processes: set[subprocess.Popen[str]],
     on_started: Callable[[], None] | None = None,
-    build_subprocess_env_fn: Callable[[], dict[str, str]],
+    build_subprocess_env_fn: Callable[..., dict[str, str]],
     read_par_pin_fn: Callable[[], str | None],
     windows_hide_flags_fn: Callable[[], int] = _windows_hide_flags,
     affinity_key: str = "",
@@ -1971,7 +2065,8 @@ def spawn_acp_process(
     model: str | None = None,
 ) -> subprocess.Popen[str]:
     """Spawn an ACP subprocess with filtered environment and cgroup/session-group containment."""
-    child_env = build_subprocess_env_fn()
+    launch_is_mux = _acp_launch_is_mux(acp_command, acp_args)
+    child_env = build_subprocess_env_fn(launch_is_mux=launch_is_mux)
     child_env.pop("ACP_MUX_SESSION_ID", None)
     if affinity_key:
         child_env["ACP_MUX_AFFINITY"] = affinity_key
@@ -1985,7 +2080,7 @@ def spawn_acp_process(
         if os.environ.get("HERMES_ANTIGRAVITY_ACP_NATIVE_GC", "").strip() == "1"
         else "0"
     )
-    if _acp_launch_is_mux(acp_command, acp_args):
+    if launch_is_mux:
         for _child_key, _operator_keys in (
             (
                 "ACP_MUX_F3_CUTOVER_ACK",
@@ -2004,7 +2099,7 @@ def spawn_acp_process(
             ):
                 child_env[_child_key] = "1"
     child_env["ACP_MUX_AFFINITY_PIN"] = "1" if pin_affinity else "0"
-    if llm_backend_postprocessing and _acp_launch_is_mux(acp_command, acp_args):
+    if llm_backend_postprocessing and launch_is_mux:
         child_env["ACP_MUX_SESSION_ORIGIN"] = "backend"
         child_env["ACP_MUX_SESSION_LIFECYCLE"] = "ephemeral"
     if trace_enabled:

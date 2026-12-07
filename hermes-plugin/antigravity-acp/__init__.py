@@ -288,7 +288,8 @@ class AntigravityACPProfile(ProviderProfile):
             if not logged_in:
                 detail = (
                     "Not signed in to Google through the official Antigravity ACP "
-                    "server; sign in to continue"
+                    "server; run the login command once to sign in to the isolated "
+                    "home (existing credentials are never copied)"
                 )
         return {
             "available": available,

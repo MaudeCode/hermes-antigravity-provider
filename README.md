@@ -218,7 +218,9 @@ Resolution precedence (strict):
   allowlist carrying no ambient provider API keys, gateway tokens, or session
   identity variables, plus a deliberately synthesized bounded set of `ACP_MUX_*`
   routing/session metadata (not Google credentials). The vendor child runs under
-  the invoking account with no filesystem sandbox.
+  the invoking account with no filesystem sandbox. The subprocess `HOME`/`GEMINI_HOME`
+  default to a plugin-managed home directory (see the isolated-home section
+  below).
 - **Tools:** native `run_command` is disabled at launch; native mutation/command
   permission requests are rejected. Hermes tools follow Hermes policy and approvals.
   Replay reads are policy-guarded; native writes are denied.
@@ -242,6 +244,54 @@ Resolution precedence (strict):
   occupancy anchor from a pre-#102 release is replaced by the next recorded
   turn. Billed tokens, context occupancy and consumption differ; `/quota` is
   unavailable.
+
+### Isolated home (default on)
+
+By default the plugin points each official-server subprocess at a
+plugin-managed home directory, created `0700` and starting empty, so the
+vendor runtime's `$HOME/.gemini` state (`GEMINI.md`, global skills/rules,
+native session stores) stays out of Hermes turns and out of the user's
+regular home. The plugin never reads or copies vendor credential files into
+it. This is environment-variable routing by the plugin, not a security
+boundary around the subprocess: there is no filesystem sandbox for it, and
+its direct file operations under the invoking account are not observed or
+prevented by the plugin.
+
+Roots:
+
+- **Hermes runtime:** `<HERMES_HOME>/plugin-data/antigravity-acp/isolated-home`
+  (naturally per-profile under multiplexed gateways).
+- **Standalone:** `${XDG_STATE_HOME:-~/.local/state}/hermes-antigravity-acp/isolated-home`.
+- **Mux launches:** bypass the routing automatically — the MUX owns per-account
+  lane homes and flock leases.
+
+`HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME` selects the mode:
+
+| Value | Behavior |
+|---|---|
+| unset or empty (default) | non-mux launches use the default home; mux launches bypass |
+| `0` / `false` / `off` / `disabled` (case-insensitive) | opt out — subprocesses keep the resolved user home (immediate rollback) |
+| an absolute directory path | use that home; must already exist (fail-closed); combining it with a mux launch fails closed |
+
+**One-time re-login after upgrading.** The default home starts empty and
+credential copying is deliberately not a migration path, so run the provider
+login command once to authenticate into the resolved home
+(`setup_status` reports it as `login_command`; `login.py --isolated-home PATH`
+targets an explicit home, and the opt-out tokens above disable that routing
+for one login). Vendor-side native session state does not move with the
+upgrade: the new home starts empty, so pre-upgrade native session references
+are not visible to subprocesses launched there, while Hermes-side continuation
+checkpoints are unaffected (they live under the Hermes home).
+
+Platform matrix (environment-variable routing; there is no filesystem sandbox
+for the subprocess): on Linux the managed home covers the vendor's file-based
+state; on macOS `GEMINI_HOME` routes `GEMINI.md`/global skills while Keychain
+credential storage stays OS-managed; Windows credential-store behavior is out
+of scope. The native session stores (`conversations/`, `brain/` under
+`<isolated-home>/.gemini/antigravity-acp/`) accumulate inside the managed home
+and are **not** swept by the opt-in native GC — cleanup there is the
+operator's responsibility, and a container/image rebuild that discards the
+home requires the one-time re-login again.
 
 See [data and permissions](docs/data-and-permissions.md) and
 [usage telemetry](docs/acp-usage-telemetry.md) for exact contracts.

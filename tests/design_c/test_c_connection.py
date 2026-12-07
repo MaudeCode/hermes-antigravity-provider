@@ -337,7 +337,7 @@ def test_windows_spawn_contract_uses_hide_flags_and_no_new_session(tmp_path, mon
             return 0
 
     monkeypatch.setattr(mod.os, "name", "nt")
-    monkeypatch.setattr(mod, "_build_subprocess_env", lambda: {})
+    monkeypatch.setattr(mod, "_build_subprocess_env", lambda **kwargs: {})
     monkeypatch.setattr(mod, "_windows_hide_flags", lambda: 0x08000000)
     monkeypatch.setattr(mod._cgroup_containment.Containment, "begin", classmethod(lambda cls: None))
     monkeypatch.setattr(mod.subprocess, "Popen", lambda argv, **kw: (captured.append(kw), _FakeProc())[-1])

@@ -417,6 +417,11 @@ def test_subprocess_environment_uses_host_policy_when_available(monkeypatch):
             "HOME": "/old-home",
             "SAFE_PROFILE_VALUE": "kept",
             "OPENAI_API_KEY": "synthetic-openai-value-not-a-key",
+            # Issue #182: the profile env is the only policy surface for the
+            # served profile (no os.environ bleed), so this filtering test
+            # declares the opt-out token itself to stay out of default
+            # isolated-home creation under a synthetic profile home.
+            "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME": "0",
         }
 
     setattr(tools_local, "hermes_subprocess_env", hermes_subprocess_env)

@@ -218,7 +218,7 @@ def test_models_cache_stores_entries_per_profile_cache_key(
     spawns: list[str] = []
     active_profile = {"name": "p1"}
 
-    def fake_capture():
+    def fake_capture(command="", args=(), raw_env=None):
         name = active_profile["name"]
         return ({}, f"/home/{name}", f"/iso/{name}", {"HOME": f"/iso/{name}"})
 

@@ -61,9 +61,39 @@ Design C keeps tool execution strictly inside Hermes while treating the ACP chil
 | HTTP request validation | Rejects non-loopback `Host` and `Origin` headers with `403`, wrong paths with `404`, missing/invalid bearer headers with `401`, undeclared tool names with JSON-RPC `-32602`, and oversized bodies (`> 16 MiB`) with `400`. |
 | Tool execution containment | `ParkedMcpServer` never executes tools; it suspends `tools/call` until Hermes supplies the tool result. Native ACP tools are disabled via `_meta.antigravity.disabledTools` (measured on `agy_acp_server 1.5.2`) and `clientCapabilities` advertises `fs=False` and `terminal=False`. |
 | Permission gate and tripwire | `PermissionGate` allows only `session/request_permission` requests carrying verified `_meta.is_mcp_tool_call == True` for the active session's MCP server name and declared tool set, selecting `allow_once` only (never `allow_always`, never title matching). Running foreign/native `tool_call` updates (`in_progress` / `completed`) trip cancellation and connection teardown. |
-| Child environment and cwd | Subprocess env is narrowed through the explicit allowlist in `_upstream._build_subprocess_env` (with profile-scoped XDG directory checks) plus explicit `MUX_ENV_KEYS` only. Each conversation defaults to a dedicated empty `0o700` temporary directory (`tempfile.mkdtemp`). |
+| Child environment and cwd | Subprocess env is narrowed through the explicit allowlist in `_upstream._build_subprocess_env` (with profile-scoped XDG directory checks) plus explicit `MUX_ENV_KEYS` only. Since issue #182 the child `HOME`/`GEMINI_HOME` default to the plugin-managed isolated home (three-mode `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME` policy — see below). Each conversation defaults to a dedicated empty `0o700` temporary directory (`tempfile.mkdtemp`). |
 | Stderr no-echo | Child stderr is drained into a bounded ring buffer and summarized only via `_acp_stderr_diagnostic` (line/byte count, truncated SHA-256 fingerprint, fixed credential-shape class names) and fixed retry classes; raw stderr bytes never reach exceptions or logs. |
 | Redacted JSON-RPC errors | Incoming JSON-RPC `error.message` strings pass through `_redact_acp_error_detail` before constructing `AcpRpcError` (and before bubbling into `ProviderError`), scrubbing OAuth URLs, `Bearer` tokens, secret assignments/query parameters, bare auth codes/tokens, and bare `ya29.` access tokens, and bounding length to 512 characters. |
+
+### Isolated child home (default on, issue #182)
+
+Parked-MCP children launch in a plugin-managed isolated home by default:
+`<get_hermes_home()>/plugin-data/antigravity-acp/isolated-home` under the
+Hermes runtime (naturally per-profile under multiplexed gateways), or
+`${XDG_STATE_HOME:-~/.local/state}/hermes-antigravity-acp/isolated-home` when
+standalone. The home is created `0700`, starts empty, and receives the child
+`HOME` plus `GEMINI_HOME=<isolated-home>/.gemini` after the Hermes
+HOME/scratch policy on purpose. This is environment-variable routing by the
+plugin, not a filesystem sandbox for the vendor binary: its direct file
+operations under the invoking account are neither claimed nor excluded here
+(section 7 of [data and permissions](data-and-permissions.md)).
+
+The three-mode `HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME` policy — explicit
+opt-out tokens (`0`/`false`/`off`/`disabled`), explicit absolute path
+(fail-closed validation; combined with a mux launch it fails closed because
+the mux owns per-account lane homes and flock leases), and the unset/empty
+default (mux entry-point launches bypass isolation automatically, detected
+through the shared `_acp_launch_is_mux` naming contract including symlink
+resolution) — is implemented once per engine and kept in lockstep between
+`parked/_upstream.py` and `replay/acp_transport.py`; parity tests pin every
+resolution case across both engines.
+
+Vendor credentials are never copied into the home (section 7 of
+[data and permissions](data-and-permissions.md)): `login.py` resolves the
+same default isolated home — plus `--isolated-home PATH` and the `=0`
+opt-out — for the one-time attended re-login, and the provider status detail
+points users at that flow. User-facing mode table, platform matrix, and
+cleanup/container-rebuild responsibilities: [README](../README.md).
 
 ### M3 ACP-Completion Correlation Boundary
 

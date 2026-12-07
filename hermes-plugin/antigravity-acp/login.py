@@ -7,6 +7,13 @@ or its models is hardcoded: authentication methods are validated against the
 methods the server advertises, and the official binary is accepted only when
 the launcher matches this project's installer-managed bytes exactly.
 
+Since issue #182 the provider isolates official-server children in a default
+isolated home; this driver authenticates into the SAME resolved isolated home
+(one-time attended re-login after the isolation upgrade — existing vendor
+credential files are never copied into it). ``--isolated-home PATH`` targets
+an explicit home, and ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME=0`` (or
+``false``/``off``/``disabled``) opts isolation out for this login.
+
 Run as ``python /path/to/plugins/model-providers/antigravity-acp/login.py``
 from an interactive terminal, or let ``hermes model`` start it inline when
 the server reports it is not logged in.
@@ -82,9 +89,94 @@ def _safe_auth_url(line: str) -> str | None:
     return candidate
 
 
-def _child_env() -> dict[str, str]:
+_ISOLATED_HOME_ENV = "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME"
+# Same opt-out tokens as the engines' three-mode policy (issue #182).
+_ISOLATED_HOME_OPT_OUTS = frozenset({"0", "false", "off", "disabled"})
+
+
+def _create_default_isolated_home() -> str:
+    """The same default isolated home the engines create for non-mux launches.
+
+    Hermes runtime (or a Hermes CLI child carrying ``HERMES_HOME``):
+    ``<home>/plugin-data/antigravity-acp/isolated-home``. Standalone:
+    ``${XDG_STATE_HOME:-~/.local/state}/hermes-antigravity-acp/isolated-home``.
+    Created ``0700``. Vendor credential files are never read or copied into it.
+    """
+    base: Path | None = None
+    try:
+        from hermes_constants import get_hermes_home as _resolve_home
+
+        base = Path(_resolve_home())
+    except Exception:
+        base = None
+    if base is None:
+        configured = str(os.environ.get("HERMES_HOME", "") or "").strip()
+        if configured:
+            base = Path(os.path.expandvars(os.path.expanduser(configured)))
+    if base is not None:
+        target = base / "plugin-data" / "antigravity-acp" / "isolated-home"
+    else:
+        xdg_state = str(os.environ.get("XDG_STATE_HOME", "") or "").strip()
+        state_root = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+        target = state_root / "hermes-antigravity-acp" / "isolated-home"
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        target.chmod(0o700)
+    except OSError:
+        raise LoginError(
+            "The default isolated home could not be created; login refused. "
+            f"Fix the path or set {_ISOLATED_HOME_ENV}=0."
+        ) from None
+    return str(target)
+
+
+def _resolve_isolated_home(*, override: str | None = None) -> str | None:
+    """Resolve the isolated home this login authenticates into (issue #182).
+
+    Mirrors the engines' three-mode policy. An explicit ``--isolated-home``
+    override wins and is created ``0700`` when missing; opt-out tokens disable
+    isolation; an explicit absolute path is validated fail-closed (it must
+    already exist, like the engines require); unset falls back to the same
+    default isolated home the engines create. Returns None when isolation is
+    off. Never reads or copies vendor credential files.
+    """
+    if override is not None and override.strip():
+        candidate = Path(override.strip()).expanduser()
+        if not candidate.is_absolute():
+            raise LoginError("--isolated-home must be an absolute directory path.")
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            candidate.chmod(0o700)
+        except OSError:
+            raise LoginError(
+                "--isolated-home could not be created as a 0700 directory."
+            ) from None
+        return str(candidate.resolve())
+    raw = str(os.environ.get(_ISOLATED_HOME_ENV, "") or "").strip()
+    if not raw:
+        return _create_default_isolated_home()
+    if raw.lower() in _ISOLATED_HOME_OPT_OUTS:
+        return None
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise LoginError(
+            f"{_ISOLATED_HOME_ENV} must be an absolute directory path; login refused."
+        )
+    if not candidate.is_dir():
+        raise LoginError(
+            f"{_ISOLATED_HOME_ENV} points to a missing or non-directory path; login refused."
+        )
+    return str(candidate.resolve())
+
+
+def _child_env(*, isolated_home: str | None = None) -> dict[str, str]:
     # No ambient provider keys, mux control variables, or session identifiers.
-    return {k: v for k, v in os.environ.items() if k.upper() in _ENV_KEYS}
+    env = {k: v for k, v in os.environ.items() if k.upper() in _ENV_KEYS}
+    home = isolated_home if isolated_home is not None else _resolve_isolated_home()
+    if home:
+        env["HOME"] = home
+        env["GEMINI_HOME"] = str(Path(home) / ".gemini")
+    return env
 
 
 def run_login(command: list[str], *, env: dict[str, str], method: str,
@@ -589,6 +681,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="ACP authentication method id; defaults to oauth-personal "
                              "and is always re-validated against the server's advertised methods.")
     parser.add_argument("--timeout", type=float, default=330.0)
+    parser.add_argument("--isolated-home", default=None,
+                        help="Absolute directory to authenticate into (the isolated home); "
+                             "overrides HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME. Created 0700 "
+                             "when missing.")
     args = parser.parse_args(argv)
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("Interactive terminal required; unattended login is refused.", file=sys.stderr)
@@ -604,7 +700,19 @@ def main(argv: list[str] | None = None) -> int:
         print("Custom provider launch configuration detected; direct login refused.", file=sys.stderr)
         return 2
     method = args.method or "oauth-personal"
+    try:
+        isolated_home = _resolve_isolated_home(override=args.isolated_home)
+    except LoginError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print("The official server performs login and manages its own credentials.")
+    if isolated_home:
+        print(f"This login authenticates into the isolated home: {isolated_home}")
+        print("Existing vendor credentials are never copied into it; after the "
+              "default-isolation upgrade this is a one-time attended re-login.")
+    else:
+        print("Isolation is opted out for this login "
+              f"({_ISOLATED_HOME_ENV} opt-out); the server uses the regular home.")
     print("Confirm that this route is permitted by your Google terms before continuing.")
     print("Do not share the login URL or record the terminal. No model prompt is sent.")
     try:
@@ -612,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Login cancelled.")
             return 1
         command, _ = _resolve_official_command()
-        run_login(command, env=_child_env(), method=method,
+        run_login(command, env=_child_env(isolated_home=isolated_home), method=method,
                   timeout=args.timeout, output=sys.stdout)
     except (OSError, RuntimeError, ValueError, EOFError) as exc:
         # Vendor output and exception text are not trusted.

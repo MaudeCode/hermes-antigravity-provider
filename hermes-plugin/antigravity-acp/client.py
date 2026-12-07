@@ -482,9 +482,13 @@ ISOLATED_HOME_ENV = _acp_transport.ISOLATED_HOME_ENV
 _configured_isolated_home = _acp_transport._configured_isolated_home
 
 
-def _build_subprocess_env(raw_env: Mapping[str, str] | None = None) -> dict[str, str]:
+def _build_subprocess_env(
+    raw_env: Mapping[str, str] | None = None, *, launch_is_mux: bool = False
+) -> dict[str, str]:
     return _acp_transport.build_subprocess_env(
-        raw_env, build_hermes_env_fn=build_hermes_subprocess_env
+        raw_env,
+        build_hermes_env_fn=build_hermes_subprocess_env,
+        launch_is_mux=launch_is_mux,
     )
 
 

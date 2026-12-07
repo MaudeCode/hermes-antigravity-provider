@@ -415,6 +415,11 @@ def test_subprocess_home_and_scratch_are_profile_scoped_and_fail_closed(
     monkeypatch, tmp_path
 ):
     client = _load_client(monkeypatch, tmp_path)
+    # Issue #182: the default isolated-home routing overrides HOME/GEMINI_HOME
+    # after the home policy on purpose; this test pins the home-policy layer
+    # itself (profile-scoped HOME/scratch passthrough + fail-closed policy),
+    # so it declares the opt-out token.
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME", "0")
     host_home = tmp_path / "host-home"
     host_home.mkdir()
     monkeypatch.setenv("HOME", str(host_home))

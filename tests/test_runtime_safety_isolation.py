@@ -280,7 +280,14 @@ def test_host_policy_success_is_narrowed_to_acp_child_minimum_contract(monkeypat
 
     def host_policy(*, inherit_credentials):
         calls.append(inherit_credentials)
-        return dict(REALISTIC_UPSTREAM_POLICY_RESULT)
+        # Issue #182: the profile env is the only policy surface for the served
+        # profile, so this filtering fixture declares the opt-out token itself —
+        # the child-env narrowing assertions below must not be confounded by
+        # default isolated-home creation/override under the synthetic home.
+        return {
+            **REALISTIC_UPSTREAM_POLICY_RESULT,
+            "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME": "0",
+        }
 
     monkeypatch.setattr(
         module,
@@ -371,6 +378,10 @@ def test_host_policy_success_rejects_arbitrary_lc_xdg_and_sibling_paths(monkeypa
             "XDG_CONFIG_HOME": str(current_base),
             "XDG_CACHE_HOME": str(sibling_base),
             "XDG_STATE_HOME": str(tmp_path / "sibling-profile" / ".local" / "state"),
+            # Issue #182: declare the opt-out in the profile payload so the
+            # XDG/LC admission assertions below test the filter itself, not an
+            # isolated-home override of the child home.
+            "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME": "0",
         }
     )
     monkeypatch.setattr(module, "build_hermes_subprocess_env", lambda: policy_result)

@@ -17,6 +17,9 @@ behaviour here: re-vendor from upstream instead.
 Lockstep deviation log: 2026-11-30 issue #127 glog INFO severity gate applied in
 lockstep with upstream ``client.py`` on this branch (the vendored stamp acb6826
 predates it); future changes must re-vendor from the fixed upstream source.
+2026-12-08 issue #182 three-mode ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`` policy
+and the symlink-resolving ``_acp_launch_is_mux`` re-vendored in lockstep with
+upstream ``replay/acp_transport.py``/``client.py``.
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -432,7 +435,49 @@ def _acp_child_env_filter(
     return narrowed
 
 
+# ---- upstream replay/acp_transport.py: mux launch detection (issue #182) --------
+
+_MUX_COMPONENT_BASENAME_RE = re.compile(r"(?:^|[-_])mux(?:\.py)?$", re.IGNORECASE)
+
+
+def _acp_launch_is_mux(command: str, args: Sequence[str]) -> bool:
+    """True only when the launch target is named as a mux entry point.
+
+    Basename matching follows the mux packaging naming contract. A launch
+    path that is a symlink is resolved with ``Path.resolve()`` before the
+    basename check as well (issue #182), so a renamed symlink to a mux entry
+    point is detected as the same launch target. ``resolve()`` is non-strict:
+    a missing path keeps its own basename and never widens detection beyond
+    an existing symlink's target name.
+    """
+
+    def _is_mux(name: object) -> bool:
+        text = str(name)
+        base = text.replace("\\", "/").rsplit("/", 1)[-1]
+        if _MUX_COMPONENT_BASENAME_RE.search(base):
+            return True
+        candidate = Path(text)
+        try:
+            if candidate.is_symlink():
+                resolved = candidate.resolve()
+                return bool(_MUX_COMPONENT_BASENAME_RE.search(resolved.name))
+        except (OSError, RuntimeError):
+            return False
+        return False
+
+    if _is_mux(command):
+        return True
+    interpreter_base = str(command).replace("\\", "/").rsplit("/", 1)[-1]
+    is_python = re.fullmatch(
+        r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?", interpreter_base, re.IGNORECASE
+    )
+    return bool(is_python and args and _is_mux(args[0]))
+
+
 ISOLATED_HOME_ENV = "HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME"
+# Explicit opt-out tokens of the three-mode policy (issue #182); compared
+# case-insensitively after stripping. Any other non-empty value is a path.
+_ISOLATED_HOME_OPT_OUT_VALUES = frozenset({"0", "false", "off", "disabled"})
 
 
 def _configured_isolated_home(source_env: Mapping[str, str] | None = None) -> str | None:
@@ -441,7 +486,9 @@ def _configured_isolated_home(source_env: Mapping[str, str] | None = None) -> st
     When *source_env* is explicitly provided (profile-scoped Hermes env or caller
     snapshot), read ONLY from *source_env* so a sibling or launch profile's
     ``os.environ`` value can never bleed in. Fails closed if configured to a
-    relative or missing path.
+    relative or missing path. This is the explicit-path reader only: opt-out
+    tokens and the unset/empty default are decided by the three-mode policy in
+    ``_resolve_isolated_home`` (issue #182).
     """
     env_view = source_env if source_env is not None else os.environ
     raw = str(env_view.get(ISOLATED_HOME_ENV, "") or "").strip()
@@ -455,7 +502,71 @@ def _configured_isolated_home(source_env: Mapping[str, str] | None = None) -> st
     return str(candidate.resolve())
 
 
-def _build_subprocess_env(raw_env: Mapping[str, str] | None = None) -> dict[str, str]:
+def _default_isolated_home() -> str:
+    """Create and return the default isolated home for non-mux launches (issue #182).
+
+    Hermes runtime: ``<get_hermes_home()>/plugin-data/antigravity-acp/isolated-home``
+    (naturally per-profile under multiplexed gateways). Standalone:
+    ``${XDG_STATE_HOME:-~/.local/state}/hermes-antigravity-acp/isolated-home``.
+    The home is created ``0700`` and reused across launches. Vendor credential
+    files are never read or copied into it (docs/data-and-permissions.md
+    §2/§7); the first attended ``login.py`` run authenticates into it instead.
+    """
+    if hermes_runtime_present():
+        base = get_hermes_home() / "plugin-data" / "antigravity-acp" / "isolated-home"
+    else:
+        xdg_state = str(os.environ.get("XDG_STATE_HOME", "") or "").strip()
+        state_root = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
+        base = state_root / "hermes-antigravity-acp" / "isolated-home"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        base.chmod(0o700)
+    except OSError as exc:
+        raise RuntimeError(
+            f"The default isolated home could not be created at {base}: {exc}. "
+            f"Fix the path or opt out with {ISOLATED_HOME_ENV}=0."
+        ) from exc
+    return str(base)
+
+
+def _resolve_isolated_home(
+    source_env: Mapping[str, str] | None = None, *, launch_is_mux: bool = False
+) -> str | None:
+    """Apply the three-mode ``HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME`` policy (issue #182).
+
+    - Explicit opt-out (``0``, ``false``, ``off``, ``disabled`` — case-insensitive):
+      isolation off; the caller keeps ``_resolve_home_dir()`` (immediate rollback).
+    - Explicit absolute path: PR #179's fail-closed validation; combined with a
+      mux launch this fails closed with a clear error because the mux owns
+      per-account lane homes and flock leases.
+    - Unset/empty (default): a mux entry-point launch bypasses isolation
+      automatically (mux lane management is preserved); every other launch
+      gets the default isolated home created ``0700``.
+
+    Returns the directory to apply as the child ``HOME``, or None. Never reads
+    or copies vendor credential files.
+    """
+    env_view = source_env if source_env is not None else os.environ
+    raw = str(env_view.get(ISOLATED_HOME_ENV, "") or "").strip()
+    if not raw:
+        return None if launch_is_mux else _default_isolated_home()
+    if raw.lower() in _ISOLATED_HOME_OPT_OUT_VALUES:
+        return None
+    configured = _configured_isolated_home(source_env)
+    if launch_is_mux:
+        raise RuntimeError(
+            f"{ISOLATED_HOME_ENV} cannot be combined with a mux launch: the mux "
+            "owns per-account lane homes and flock leases, and an explicit "
+            "isolated home would collide with them. Unset "
+            f"{ISOLATED_HOME_ENV} (mux launches bypass isolation by default) "
+            "or launch the official server directly."
+        )
+    return configured
+
+
+def _build_subprocess_env(
+    raw_env: Mapping[str, str] | None = None, *, launch_is_mux: bool = False
+) -> dict[str, str]:
     """Build the ACP child environment under the ACP minimum contract.
 
     Hermes' credential-aware subprocess policy is the base when available; the
@@ -464,6 +575,10 @@ def _build_subprocess_env(raw_env: Mapping[str, str] | None = None) -> dict[str,
     child contract, so neither arbitrary secret-bearing environment keys nor
     inherited ``ACP_MUX_*`` configuration can cross the process boundary —
     regardless of what the host policy returns.
+
+    *launch_is_mux* names whether the launch target is a mux entry point so
+    the isolated-home policy (issue #182) can bypass isolation for mux lane
+    management and fail closed on an explicit isolated home + mux conflict.
     """
     resolved_raw: dict[str, str]
     if raw_env is not None:
@@ -471,7 +586,7 @@ def _build_subprocess_env(raw_env: Mapping[str, str] | None = None) -> dict[str,
     else:
         hermes_env = build_hermes_subprocess_env()
         resolved_raw = hermes_env if hermes_env is not None else dict(os.environ)
-    isolated_home = _configured_isolated_home(resolved_raw)
+    isolated_home = _resolve_isolated_home(resolved_raw, launch_is_mux=launch_is_mux)
     child_home = isolated_home or _resolve_home_dir()
     env = _acp_child_env_filter(resolved_raw, profile_home=child_home)
     if hermes_runtime_present():
@@ -479,6 +594,8 @@ def _build_subprocess_env(raw_env: Mapping[str, str] | None = None) -> dict[str,
     env["HOME"] = child_home
     apply_subprocess_home_env(env)
     if isolated_home is not None:
+        # Deliberately AFTER apply_subprocess_home_env: the isolated home
+        # overrides the container home-mode=auto policy on purpose (#182).
         env["HOME"] = isolated_home
         env["GEMINI_HOME"] = str(Path(isolated_home) / ".gemini")
     return env

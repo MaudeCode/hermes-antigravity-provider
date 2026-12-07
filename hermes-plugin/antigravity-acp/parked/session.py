@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
+from . import plugin_config as _plugin_config
 from .acp_connection import AcpConnection, AcpError
 from .permission import PermissionGate
 
@@ -219,9 +220,32 @@ def _nearest(thinking: str, offered: list[str]) -> str | None:
     return ranked[0][2] if ranked else None
 
 
-def _composite(model: str, thinking: str | None, legacy_ids: list[str]) -> str:
+def effort_groups(ids: list[str]) -> dict[str, list[str]]:
+    """``{base: [sibling ids in offered order]}`` for every base with 2+ offered ``<base>-<level>`` ids.
+
+    A base the server also offers as its own id is a real model, so its siblings are never grouped under it.
+    """
+    groups: dict[str, list[str]] = {}
+    for model_id in dict.fromkeys(ids):
+        base, _, suffix = model_id.rpartition("-")
+        if base and suffix in THINKING_LEVELS:
+            groups.setdefault(base, []).append(model_id)
+    return {base: group for base, group in groups.items() if len(group) > 1 and base not in ids}
+
+
+def _composite(model: str, thinking: str | None, legacy_ids: list[str], current: str = "") -> str:
     """``<base>-<level>`` nearest to ``thinking`` among the siblings agy offers when ``model`` is a composite id
-    (``fake-model-a-medium``), else ``model``."""
+    (``fake-model-a-medium``), else ``model``.
+
+    With ``collapse_effort_models`` on, a grouped base id (``fake-model-a``) also resolves to a sibling: nearest to
+    ``thinking``, or without one ``current`` when it is in the group, else the first offered.
+    """
+    group = effort_groups(legacy_ids).get(model) if _plugin_config.collapse_effort_models() else None
+    if group:
+        level = _nearest(thinking or "", [i.rpartition("-")[2] for i in group])
+        if level:
+            return f"{model}-{level}"
+        return current if current in group else group[0]
     base, _, suffix = model.rpartition("-")
     if not thinking or suffix not in THINKING_LEVELS:
         return model
@@ -237,7 +261,8 @@ def select_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any
     suffix over global ``thinking``. Otherwise a composite-looking id maps to the nearest offered sibling if any,
     and ``thought_level`` is set to the nearest offered level when the picked id does not match ``thinking``.
     """
-    legacy = [str(m.get("modelId")) for m in (new_result.get("models") or {}).get("availableModels") or []
+    models = new_result.get("models") or {}
+    legacy = [str(m.get("modelId")) for m in models.get("availableModels") or []
               if isinstance(m, dict)]
     if model and model.rpartition("-")[2] in THINKING_LEVELS and model in legacy:
         # An effort-qualified id the server offers is an explicit choice (live: ``gemini-4-neon-xhigh``): it wins over
@@ -245,7 +270,7 @@ def select_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any
         # ``-medium`` for every ``-xhigh`` request whenever ``agent.reasoning_effort: medium`` was configured.
         _set_model(conn, session_id, new_result, model)
         return model
-    picked = _composite(model, thinking, legacy) if model else ""
+    picked = _composite(model, thinking, legacy, str(models.get("currentModelId") or "")) if model else ""
     if picked:
         _set_model(conn, session_id, new_result, picked)
     if not thinking or picked.rpartition("-")[2] == thinking:

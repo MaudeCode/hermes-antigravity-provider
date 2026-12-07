@@ -91,6 +91,37 @@ def test_discovery_returns_live_server_rows(monkeypatch):
     assert profile.fetch_models() == ["fake-model-a", "fake-model-b-high"]
 
 
+def test_effort_siblings_collapse_only_when_enabled(monkeypatch, tmp_path):
+    env = "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS"
+    monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    profile = _profile(monkeypatch, {"available_models": [
+        {"modelId": "fake-model-a-low", "name": "Fake Model A (Low)"},
+        {"modelId": "fake-model-b-high", "name": "Fake Model B (High)"},  # singleton
+        {"modelId": "fake-model-a-xhigh", "name": "Fake Model A (XHigh)"},
+        {"modelId": "fake-model-c-medium"},
+        {"modelId": "fake-model-c-high", "name": "Fake Model C High"},
+        {"modelId": "fake-model-d"},  # a real base id keeps its siblings listed
+        {"modelId": "fake-model-d-low"},
+        {"modelId": "fake-model-d-high"},
+    ]})
+    server_ids = [r["id"] for r in profile.discover_models()]
+    assert len(server_ids) == 8  # default off
+
+    monkeypatch.setenv(env, "1")  # applies to the already-cached listing
+    assert profile.discover_models() == [
+        {"id": "fake-model-a", "label": "Fake Model A"},
+        {"id": "fake-model-b-high", "label": "Fake Model B (High)"},
+        {"id": "fake-model-c", "label": "Fake Model C"},
+        {"id": "fake-model-d"},
+        {"id": "fake-model-d-low"},
+        {"id": "fake-model-d-high"},
+    ]
+
+    monkeypatch.delenv(env)
+    assert [r["id"] for r in profile.discover_models()] == server_ids
+
+
 def test_discovery_skips_malformed_rows(monkeypatch):
     """A server row that is not an object (or carries a non-string id) is skipped, never crashes the picker."""
     profile = _profile(monkeypatch, {"available_models": [

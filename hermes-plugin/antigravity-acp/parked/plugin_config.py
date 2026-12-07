@@ -594,3 +594,8 @@ def resolve_bool_flag(key: str, env_var: str, default: bool = False) -> bool:
     if isinstance(cfg, bool):
         return cfg
     return default
+
+
+def collapse_effort_models() -> bool:
+    """Opt-in (default off): present ``<base>-<level>`` sibling model ids as one ``<base>`` row."""
+    return resolve_bool_flag("collapse_effort_models", "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS")

@@ -178,6 +178,7 @@ Resolution precedence (strict):
 | Setting key | Type / Choices | Default | Environment override |
 |---|---|---|---|
 | `thinking_level` | `auto` / `low` / `medium` / `high` / `xhigh` | `"auto"` | `HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL` / `HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL` |
+| `collapse_effort_models` (Parked-MCP only) | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS` |
 | `max_idle_warm` | `int` (>=0) | `4` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM` |
 | `idle_ttl_seconds` | `float` (>=0) | `1800.0` | `HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS` |
 | `max_sessions_per_conn` | `int` (>=1) | `3` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN` |
@@ -196,6 +197,8 @@ Resolution precedence (strict):
 | `limit_ttl_seconds` | `int` (>0) | `604800` | `HERMES_ANTIGRAVITY_ACP_LIMIT_TTL_SECONDS` |
 | `trace` | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_TRACE` |
 | `trace_silence_seconds` | `float` (>0) | `60.0` | `HERMES_ANTIGRAVITY_ACP_TRACE_SILENCE_SECONDS` |
+
+> **Note (`collapse_effort_models` mid-thread effort changes):** When switching between explicit composite models in the picker, Hermes warns about accumulated context before changing models. With `collapse_effort_models` enabled, changing `reasoning_effort` mid-conversation keeps the same base model ID in the picker so that warning does not trigger—however, Parked-MCP still opens a fresh ACP session whenever thinking changes mid-conversation and replays the accumulated context from scratch.
 
 > **Note (`plugins/model-providers/` manual installs):** Plugins installed via the catalog or `hermes plugins install` (`${HERMES_HOME}/plugins/<id>/`) appear in Hermes Desktop under `Settings > Plugins`. Manual or developer deployments placed under `${HERMES_HOME}/plugins/model-providers/<id>/` may be hidden in Hermes Desktop due to an upstream UI filter treating `model-providers/` entries as built-in providers; in that layout, configure settings via `hermes plugins config`, `${HERMES_HOME}/config.yaml` (`plugins.entries.model-providers/antigravity-acp.settings`), or `HERMES_ANTIGRAVITY_ACP_*` environment variables.
 

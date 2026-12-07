@@ -66,6 +66,7 @@ def _flat_manifest() -> dict[str, str]:
 
 EXPECTED_CONFIG_SCHEMA_TYPES = {
     "thinking_level": "str",
+    "collapse_effort_models": "bool",
     "max_idle_warm": "int",
     "idle_ttl_seconds": "float",
     "max_sessions_per_conn": "int",

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -76,6 +77,27 @@ def _is_foreign_provider_command(command: Any, own_commands: set[str]) -> bool:
     return False
 
 
+def _collapse_effort_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replace each effort sibling group with one base-id row, at the position of its first sibling."""
+    from .session import effort_groups
+
+    groups = effort_groups([row["id"] for row in rows])
+    base_of = {model_id: base for base, group in groups.items() for model_id in group}
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        base = base_of.get(row["id"])
+        if base is None:
+            out[row["id"]] = row
+            continue
+        collapsed = out.setdefault(base, {"id": base})
+        level = row["id"].rpartition("-")[2]
+        suffix = rf"(?:\s*\(\s*{level}\s*\)|[\s_-]+{level})\s*$"
+        label, stripped = re.subn(suffix, "", row.get("label", ""), flags=re.IGNORECASE)
+        if stripped and label and label != base:
+            collapsed.setdefault("label", label)
+    return list(out.values())
+
+
 class AntigravityAcpMcpProfile(ProviderProfile):
     def create_client(self, **client_kwargs: Any) -> Any:
         from .client import AntigravityAcpMcpClient
@@ -113,7 +135,14 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         failure (the picker then shows ``fallback_models``, which is intentionally empty — an
         unverified model is never offered). A fresh cached listing answers without spawning the server;
         the cache is keyed by the resolved launcher, so repointing the launcher invalidates it.
+        With ``collapse_effort_models`` on, effort sibling ids are listed as one base-id row.
         """
+        rows = self._server_model_rows()
+        if rows and _plugin_config.collapse_effort_models():
+            return _collapse_effort_rows(rows)
+        return rows
+
+    def _server_model_rows(self) -> list[dict[str, Any]] | None:
         launcher = (_configured_command() or self.process_command, tuple(self.process_args))
         cached = getattr(self, "_models_cache", None)
         if cached is not None and cached[2] == launcher and time.monotonic() < cached[0]:

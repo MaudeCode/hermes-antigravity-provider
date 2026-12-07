@@ -489,6 +489,25 @@ def test_stdlib_yaml_parser_handles_apostrophes_skipped_lists_and_tabbed_blocks(
     assert pc.get_setting("thinking_level") == "high"
 
 
+def test_collapse_effort_models_default_config_and_env(monkeypatch, tmp_path) -> None:
+    home = tmp_path / "hermes"
+    _clear_acp_env(monkeypatch)
+    _, pc = _load_standalone_parked(monkeypatch, home)
+    assert pc.collapse_effort_models() is False
+
+    _write_config(
+        home,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        collapse_effort_models: true\n",
+    )
+    assert pc.collapse_effort_models() is True
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS", "0")
+    assert pc.collapse_effort_models() is False
+
+
 def test_resolve_int_accepts_whole_number_float_and_rejects_fractional(
     monkeypatch, tmp_path
 ) -> None:

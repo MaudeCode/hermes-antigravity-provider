@@ -3,6 +3,7 @@
 early_update       send a session/update for the new session BEFORE the session/new reply
 config_options     configOptions list returned by session/new
 legacy_models      models.availableModels modelIds returned by session/new
+current_model      models.currentModelId returned with legacy_models
 prompt_images      initialize declares agentCapabilities.promptCapabilities.image
 flood_stderr       bytes of stderr written (blocking) before the initialize reply
 stderr_lines       lines written to stderr when exiting
@@ -69,6 +70,8 @@ while True:
         result = {"sessionId": sid, "configOptions": B.get("config_options", [])}
         if B.get("legacy_models"):
             result["models"] = {"availableModels": [{"modelId": m} for m in B["legacy_models"]]}
+            if B.get("current_model"):
+                result["models"]["currentModelId"] = B["current_model"]
         emit({"jsonrpc": "2.0", "id": rid, "result": result})
     elif method == "session/prompt":
         sid = params["sessionId"]

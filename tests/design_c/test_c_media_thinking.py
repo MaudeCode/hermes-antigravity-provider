@@ -145,6 +145,37 @@ def test_thinking_selection(connect, model, thinking, expected, caplog):
     ) in caplog.text
 
 
+COLLAPSE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS"
+GROUPED = ["fake-model-a-low", "fake-model-a-high", "fake-model-a-xhigh", "fake-model-b-high"]
+
+
+@pytest.mark.parametrize(("enabled", "model", "thinking", "current", "picked"), [
+    # off (default): a base id is passed through untouched
+    (False, "fake-model-a", "high", "", "fake-model-a"),
+    (False, "fake-model-a", None, "fake-model-a-high", "fake-model-a"),
+    # on: nearest offered sibling, ties to the lower level; effort beats currentModelId
+    (True, "fake-model-a", "high", "fake-model-a-low", "fake-model-a-high"),
+    (True, "fake-model-a", "medium", "", "fake-model-a-low"),
+    # on, no effort: currentModelId if it is in the group, else the first offered sibling
+    (True, "fake-model-a", None, "fake-model-a-high", "fake-model-a-high"),
+    (True, "fake-model-a", None, "fake-model-b-high", "fake-model-a-low"),
+    # on: a singleton is not a group
+    (True, "fake-model-b", None, "", "fake-model-b"),
+    # on: an offered composite id still wins over effort (#158)
+    (True, "fake-model-a-high", "low", "", "fake-model-a-high"),
+])
+def test_collapsed_base_id_selection(connect, monkeypatch, enabled, model, thinking, current, picked):
+    if enabled:
+        monkeypatch.setenv(COLLAPSE_ENV, "1")
+    else:
+        monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    conn = connect({"legacy_models": GROUPED, "current_model": current})
+    session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                          model=model, thinking=thinking)
+    assert [p["modelId"] for m, p in calls(conn) if m == "session/set_model"] == [picked]
+    assert session.effective_model == picked
+
+
 def test_thinking_change_mid_conversation_opens_a_fresh_session(tmp_path):
     conv, log = make_conv(tmp_path, [[{"text": "one"}], [{"text": "two"}], [{"text": "three"}]])
     try:

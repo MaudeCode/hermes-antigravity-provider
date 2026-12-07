@@ -149,6 +149,7 @@ PUBLIC_PROVIDER_FILES = frozenset(
         "parked/usage_store.py",
         # Replay-engine submodules (issue #164).
         "replay/__init__.py",
+        "replay/acp_transport.py",
         "replay/model_surface.py",
         "replay/stderr_classifier.py",
         "replay/tool_postprocess.py",

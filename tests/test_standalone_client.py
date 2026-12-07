@@ -2346,3 +2346,152 @@ def test_full_replay_diagnostics_classify_reason_and_hide_content(monkeypatch, c
     replay_lines = [m for m in caplog.messages if "ACP full replay:" in m]
     assert len(replay_lines) == 1
     assert "reason=frontier_mismatch" in replay_lines[0]
+
+
+def test_acp_transport_client_reexports_and_monkeypatch_seams(monkeypatch, tmp_path) -> None:
+    """Phase 4 seam: client re-exports and transport monkeypatch paths stay intact."""
+    import importlib
+    import io
+    import subprocess as _subprocess
+    from typing import Any
+
+    _, client, client_module = _load(monkeypatch)
+    pkg_name = client_module.__name__.rsplit(".", 1)[0]
+    transport_mod = importlib.import_module(f"{pkg_name}.replay.acp_transport")
+    bridge_mod = importlib.import_module(f"{pkg_name}.bridge")
+
+    for name in (
+        "_ResumeIdentityMismatchError",
+        "_AcpCancelledError",
+        "_is_inband_digest_error",
+        "_vendor_turn_digest",
+        "_format_continuation_delta",
+        "_effective_timeout",
+        "_safe_path",
+        "_fs_read_text_file",
+        "_fs_write_text_file",
+        "_safe_read_permission_option",
+        "_safe_reject_permission_option",
+        "_emit_permission_telemetry",
+        "_capture_context_occupancy",
+        "_capture_turn_usage",
+        "_build_usage_telemetry",
+        "_image_blocks_for_messages",
+        "_resume_session_missing",
+        "_native_token_limit",
+        "_learn_native_limit",
+        "_rotation_threshold",
+        "_resolve_acp_working_directory",
+        "_classify_acp_stop_reason",
+        "_classify_model_surface",
+        "_windows_hide_flags",
+    ):
+        assert getattr(client_module, name) is getattr(transport_mod, name)
+
+    for name in (
+        "MalformedToolCallError",
+        "advertised_tool_names",
+        "extract_tool_calls_from_text",
+        "render_tool_bridge_sections",
+    ):
+        assert getattr(client_module, name) is getattr(bridge_mod, name)
+
+    # 1. _spawn propagates _build_subprocess_env, _read_par_pin, and _windows_hide_flags seams.
+    seen_popen: list[dict[str, Any]] = []
+    par_file = tmp_path / "canary.par"
+    par_file.write_text("stub", encoding="utf-8")
+
+    class _DummyProc:
+        pid = 42424
+        stdin = io.StringIO()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(client_module, "_build_subprocess_env", lambda: {"PATH": "/bin", "SEAM": "ok"})
+    monkeypatch.setattr(client_module, "_read_par_pin", lambda: str(par_file))
+    monkeypatch.setattr(client_module, "_windows_hide_flags", lambda: 0x1234)
+    monkeypatch.setattr(
+        transport_mod.cgroup_containment.Containment,
+        "begin",
+        classmethod(lambda cls: None),
+    )
+    monkeypatch.setattr(
+        _subprocess,
+        "Popen",
+        lambda argv, **kw: (seen_popen.append(kw), _DummyProc())[-1],
+    )
+    proc = client._spawn(affinity_key="aff-seam")
+    try:
+        assert proc.pid == 42424
+        assert len(seen_popen) == 1
+        assert seen_popen[0]["env"]["SEAM"] == "ok"
+        assert seen_popen[0]["env"]["ACP_MUX_PAR"] == str(par_file)
+        assert seen_popen[0]["creationflags"] == 0x1234
+    finally:
+        client._active_processes.discard(proc)
+
+    # 2. _handle_server_message delegates to client_module._capture_usage_delta.
+    seen_updates: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        client_module,
+        "_capture_usage_delta",
+        lambda update, stats: seen_updates.append(dict(update)),
+    )
+    handled = client._handle_server_message(
+        {
+            "method": "session/update",
+            "params": {"update": {"sessionUpdate": "usage_update", "used": 12, "size": 100}},
+        },
+        process=_DummyProc(),
+        cwd=str(tmp_path),
+        text_parts=[],
+        reasoning_parts=[],
+        activity_stats={},
+    )
+    assert handled is True
+    assert seen_updates == [{"sessionUpdate": "usage_update", "used": 12, "size": 100}]
+
+    # 3. _run_prompt delegates through _run_prompt_once and _run_prompt_once uses _wire_media_blocks.
+    seen_media: list[tuple[dict[str, str], ...]] = []
+    monkeypatch.setattr(
+        client_module,
+        "_wire_media_blocks",
+        lambda blocks: (seen_media.append(tuple(blocks)), [])[-1],
+    )
+
+    class _FakeSessionCtx:
+        def __enter__(self):
+            def fake_request(method, params=None, **_kwargs):
+                if method == "session/prompt":
+                    return {"stopReason": "end_turn"}
+                return {"sessionId": "sess-seam-1"}
+
+            return (
+                {"sessionId": "sess-seam-1"},
+                fake_request,
+                {"session_id": "sess-seam-1"},
+            )
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr(client, "_session", lambda *args, **kwargs: _FakeSessionCtx())
+    session_result: dict[str, object] = {}
+    answer, _reasoning = client._run_prompt(
+        "hello seam",
+        timeout_seconds=10.0,
+        session_result=session_result,
+        image_blocks=({"type": "image", "mimeType": "image/png", "data": "abc"},),
+    )
+    assert answer == ""
+    assert session_result.get("session_id") == "sess-seam-1"
+    assert seen_media == [({"type": "image", "mimeType": "image/png", "data": "abc"},)]

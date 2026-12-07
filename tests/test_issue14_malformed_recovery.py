@@ -1016,3 +1016,84 @@ def test_strict_regeneration_wire_accepts_resume_omitting_session_id(monkeypatch
     rows = _wire_rows(tmp_path)
     assert len([row for row in rows if row["method"] == "session/prompt"]) == 2
     assert len([row for row in rows if row["method"] == "session/resume"]) == 1
+
+
+def test_tool_postprocess_client_reexports_and_monkeypatch_seams(monkeypatch) -> None:
+    """Phase 3 seam: client re-exports and monkeypatch paths stay intact."""
+    import importlib
+
+    _, client, client_module = _load(monkeypatch)
+    pkg_name = client_module.__name__.rsplit(".", 1)[0]
+    postprocess_mod = importlib.import_module(f"{pkg_name}.replay.tool_postprocess")
+    bridge_mod = importlib.import_module(f"{pkg_name}.bridge")
+
+    for name in (
+        "_DUPLICATE_NO_PROGRESS_CORRECTION",
+        "_MAX_DUPLICATE_NO_PROGRESS_CORRECTIONS",
+        "_MALFORMED_TOOL_CALL_CORRECTION",
+        "_MAX_MALFORMED_TOOL_CALL_CORRECTIONS",
+        "_MAX_MALFORMED_TOOL_CALL_CORRECTIONS_TOTAL",
+        "_redact_inline_image_payloads",
+        "_fp_render_message_content",
+        "_fp_render_prompt_message",
+        "_render_message_content",
+        "_tool_execution_failed",
+        "_tool_result_status",
+        "_latest_tool_result_failed",
+        "_normalized_tool_arguments",
+        "_tool_result_reports_unchanged",
+        "_latest_unchanged_tool_signature",
+        "_repeats_latest_unchanged_call",
+        "_without_openai_tool",
+        "_extract_advertised_tool_calls",
+        "_tool_bridge_activity",
+        "_sha256_text",
+        "_fingerprint_prompt_message",
+        "_message_fingerprint",
+        "_context_fingerprint",
+        "_mint_unique_tool_call_ids",
+        "_response_fingerprint",
+    ):
+        assert getattr(client_module, name) is getattr(postprocess_mod, name)
+
+    assert (
+        client_module._extract_with_malformed_recovery_impl
+        is postprocess_mod.extract_with_malformed_recovery
+    )
+    assert (
+        client_module._correct_duplicate_no_progress
+        is postprocess_mod.correct_duplicate_no_progress
+    )
+    for name in (
+        "MalformedToolCallError",
+        "advertised_tool_names",
+        "extract_tool_calls_from_text",
+    ):
+        assert getattr(client_module, name) is getattr(bridge_mod, name)
+
+    seen_mint: list[list[str]] = []
+    orig_mint = client_module._mint_unique_tool_call_ids
+
+    def wrapped_mint(tool_calls, messages):
+        seen_mint.append([getattr(call, "id", "") for call in tool_calls])
+        return orig_mint(tool_calls, messages)
+
+    seen_extract: list[list[str]] = []
+    orig_extract = client_module._extract_advertised_tool_calls
+
+    def wrapped_extract(text, tools):
+        seen_extract.append([tool["function"]["name"] for tool in tools])
+        return orig_extract(text, tools)
+
+    monkeypatch.setattr(client_module, "_mint_unique_tool_call_ids", wrapped_mint)
+    monkeypatch.setattr(client_module, "_extract_advertised_tool_calls", wrapped_extract)
+    _fake_run_prompt(client, monkeypatch, [_malformed_call(), _valid_call(call_id="call-seam")])
+
+    completion = client.chat.completions.create(
+        model="fake-model-a",
+        messages=[{"role": "user", "content": "seam check"}],
+        tools=[_tool_schema("read_file")],
+    )
+    assert completion.choices[0].message.tool_calls[0].id == "call-seam"
+    assert seen_extract == [["read_file"], ["read_file"]]
+    assert seen_mint == [["call-seam"]]

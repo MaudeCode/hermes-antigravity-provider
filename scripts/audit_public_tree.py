@@ -151,6 +151,7 @@ PUBLIC_PROVIDER_FILES = frozenset(
         "replay/__init__.py",
         "replay/model_surface.py",
         "replay/stderr_classifier.py",
+        "replay/tool_postprocess.py",
         "replay/warm_pool.py",
     }
 )

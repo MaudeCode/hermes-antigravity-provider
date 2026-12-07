@@ -5,7 +5,7 @@ import pytest
 
 from antigravity_acp_mcp.acp_connection import AcpError
 from antigravity_acp_mcp.permission import PermissionGate
-from antigravity_acp_mcp.session import NATIVE_TOOLS, new_session
+from antigravity_acp_mcp.session import NATIVE_TOOLS, new_session, switch_model
 
 from ._support import dump
 
@@ -52,6 +52,31 @@ def test_model_selection_method(connect, config_options, method, key):
     session = new_session(conn, mcp_server=SERVER, gate=gate(), model="m2")
     (params,) = requests_of(conn, method)
     assert params["sessionId"] == session.session_id and "m2" in params.values() and key in params
+
+
+def test_switch_model_reselects_on_a_live_session_against_the_cached_surface(connect):
+    # Issue #180: a mid-session re-selection resolves against the surface session/new authored
+    # and routes through the same methods as at creation (#158 composite precedence applies).
+    conn = connect({"legacy_models": ["fake-model-a-medium", "fake-model-a-high", "fake-model-b-high"],
+                    "config_options": [{"id": "thinking_level", "category": "thought_level",
+                                        "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}]}]})
+    session = new_session(conn, mcp_server=SERVER, gate=gate())
+    assert session.surface["models"]["availableModels"][0]["modelId"] == "fake-model-a-medium"
+    picked = switch_model(conn, session, "fake-model-a-high", "medium")
+    assert picked == "fake-model-a-high"
+    methods = [m["method"] for m in dump(conn)["log"]
+               if m.get("method") in ("session/set_model", "session/set_config_option")]
+    assert methods == ["session/set_model"]  # the offered composite carries its own level
+
+
+def test_switch_model_propagates_server_refusal(connect):
+    # The conversation layer degrades to replay on any RPC failure; the session layer must
+    # surface the refusal instead of pretending the switch happened.
+    conn = connect({"legacy_models": ["fake-model-a-high"],
+                    "switch_rpc_error": {"code": -32602, "message": "not available"}})
+    session = new_session(conn, mcp_server=SERVER, gate=gate())
+    with pytest.raises(AcpError):
+        switch_model(conn, session, "fake-model-a-high", None)
 
 
 @pytest.mark.parametrize(

@@ -176,8 +176,13 @@ def test_collapsed_base_id_selection(connect, monkeypatch, enabled, model, think
     assert session.effective_model == picked
 
 
-def test_thinking_change_mid_conversation_opens_a_fresh_session(tmp_path):
-    conv, log = make_conv(tmp_path, [[{"text": "one"}], [{"text": "two"}], [{"text": "three"}]])
+def test_thinking_change_mid_conversation_switches_in_place(tmp_path):
+    # Issue #180: the official server records mid-session selections and rebuilds its agent
+    # at the next turn with the persisted trajectory (live-verified on agy_acp_server 1.5.2),
+    # so a thinking change continues on the SAME session — no fresh session/new, no replay.
+    conv, log = make_conv(tmp_path, [[{"text": "one"}], [{"text": "two"}], [{"text": "three"}]],
+                          behaviour_extra={"available_models": [{"modelId": m} for m in LEGACY],
+                                           "config_options": THOUGHT})
     try:
         msgs = [SYS, {"role": "user", "content": "q"}]
         conv.run(msgs, TOOLS, "m", thinking="medium")
@@ -185,8 +190,80 @@ def test_thinking_change_mid_conversation_opens_a_fresh_session(tmp_path):
         conv.run(msgs, TOOLS, "m", thinking="medium")  # same level: continue on the same session
         msgs += [{"role": "assistant", "content": "two"}, {"role": "user", "content": "more"}]
         conv.run(msgs, TOOLS, "m", thinking="high")
-        sids = [e["sid"] for e in events(log) if e["ev"] == "prompt"]
-        assert sids[0] == sids[1] != sids[2]
+        ev = events(log)
+        sids = [e["sid"] for e in ev if e["ev"] == "prompt"]
+        assert sids[0] == sids[1] == sids[2]
+        assert len([e for e in ev if e["ev"] == "new"]) == 1
+        assert any(e["ev"] == "set_config_option" and e.get("value") == "high" for e in ev)
+    finally:
+        conv.close()
+
+
+def test_model_change_mid_conversation_switches_in_place_with_158_precedence(tmp_path):
+    # An offered effort-qualified composite id keeps its own suffix over the global thinking
+    # level mid-session too (#158 precedence), and once the conversation settled on the new
+    # id the next turn continues without another switch RPC.
+    conv, log = make_conv(tmp_path, [[{"text": "one"}], [{"text": "two"}], [{"text": "three"}]],
+                          behaviour_extra={"available_models": [{"modelId": m} for m in LEGACY],
+                                           "config_options": THOUGHT})
+    try:
+        msgs = [SYS, {"role": "user", "content": "q"}]
+        conv.run(msgs, TOOLS, "fake-model-a-medium", thinking="medium")
+        msgs += [{"role": "assistant", "content": "one"}, {"role": "user", "content": "next"}]
+        conv.run(msgs, TOOLS, "fake-model-a-xhigh", thinking="medium")
+        msgs += [{"role": "assistant", "content": "two"}, {"role": "user", "content": "again"}]
+        conv.run(msgs, TOOLS, "fake-model-a-xhigh", thinking="medium")
+        ev = events(log)
+        assert len({e["sid"] for e in ev if e["ev"] == "prompt"}) == 1
+        assert [e.get("modelId") for e in ev if e["ev"] == "set_model"] == \
+            ["fake-model-a-medium", "fake-model-a-xhigh"]  # creation + exactly one in-place switch
+        assert not [e for e in ev if e["ev"] == "set_config_option"]  # the composite carries its level
+        assert conv.session.effective_model == "fake-model-a-xhigh"
+        assert conv.model == "fake-model-a-xhigh|medium"
+    finally:
+        conv.close()
+
+
+def test_mid_session_switch_rpc_error_falls_back_to_replay(tmp_path):
+    # A server refusing mid-session switches (but accepting creation-time selection) degrades
+    # the in-place attempt to the fail-closed replay path: fresh session, full history replay.
+    conv, log = make_conv(tmp_path, [[{"text": "one"}], [{"text": "two"}]],
+                          behaviour_extra={"available_models": [{"modelId": m} for m in LEGACY],
+                                           "config_options": THOUGHT,
+                                           "reject_mid_session_switch": True})
+    try:
+        msgs = [SYS, {"role": "user", "content": "q"}]
+        r1 = conv.run(msgs, TOOLS, "fake-model-a-medium", thinking="medium")
+        msgs += [{"role": "assistant", "content": r1["text"]}, {"role": "user", "content": "next"}]
+        r2 = conv.run(msgs, TOOLS, "fake-model-a-high", thinking="medium")
+        ev = events(log)
+        sids = [e["sid"] for e in ev if e["ev"] == "prompt"]
+        assert len(sids) == 2 and sids[0] != sids[1]
+        assert len([e for e in ev if e["ev"] == "new"]) == 2
+        texts = [e["text"] for e in ev if e["ev"] == "prompt"]
+        assert "q" in texts[1] and "one" in texts[1]  # the whole history was replayed
+        assert r2["text"] == "two"
+    finally:
+        conv.close()
+
+
+def test_tool_list_change_still_forces_replay_when_model_is_stable(tmp_path):
+    # Issue #180 keeps tools_fp immutable: a tool list change replays even though the
+    # model|thinking pair is unchanged and could otherwise continue in place.
+    conv, log = make_conv(tmp_path, [[{"text": "one"}], [{"text": "two"}]])
+    try:
+        msgs = [SYS, {"role": "user", "content": "q"}]
+        conv.run(msgs, TOOLS, "m")
+        msgs += [{"role": "assistant", "content": "one"}, {"role": "user", "content": "next"}]
+        other_tools = [{**TOOLS[0], "function": {**TOOLS[0]["function"], "name": "fetch2"}}]
+        conv.run(msgs, other_tools, "m")
+        ev = events(log)
+        sids = [e["sid"] for e in ev if e["ev"] == "prompt"]
+        assert len(sids) == 2 and sids[0] != sids[1]
+        texts = [e["text"] for e in ev if e["ev"] == "prompt"]
+        assert "q" in texts[1]  # history replayed into the fresh session
+        # each session made its own creation-time selection; no mid-session switch RPC on s1
+        assert [e["sid"] for e in ev if e["ev"] == "set_model"] == ["s1", "s2"]
     finally:
         conv.close()
 

@@ -13,6 +13,7 @@ agent_request      method sent as an agent->client request during session/prompt
 wait_cancel        after the permission request, read until session/cancel arrives
 stop_reason        prompt result stopReason (default end_turn)
 update_on_prompt   session/update payloads sent during session/prompt
+switch_rpc_error   JSON-RPC error reply for session/set_model and session/set_config_option
 x/dump returns env NAMES (+ ACP_MUX_* values), cwd and every message received.
 """
 
@@ -100,5 +101,10 @@ while True:
         }})
     elif method == "x/error":
         emit({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "boom"}})
+    elif method in ("session/set_model", "session/set_config_option"):
+        if B.get("switch_rpc_error") is not None:
+            emit({"jsonrpc": "2.0", "id": rid, "error": B["switch_rpc_error"]})
+        else:
+            emit({"jsonrpc": "2.0", "id": rid, "result": {}})
     elif rid is not None:
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})

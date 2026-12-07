@@ -72,7 +72,7 @@ from .matcher import (
 )
 from .parked_mcp import DEFAULT_DEADLINE_SECONDS, ParkedCall, ParkedMcpServer
 from .permission import PermissionGate
-from .session import AcpSession, new_session
+from .session import AcpSession, new_session, switch_model
 
 logger = logging.getLogger(__name__)
 
@@ -1268,6 +1268,8 @@ class Conversation:
         req_model = str(model or "").strip()
         tools_fp = json.dumps(mcp_tools(tools), sort_keys=True)
         need_open = False
+        need_switch = False
+        switch_delta: list[dict[str, Any]] = []
         pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         with self.lock:
             decision = classify(messages, self.view, tools)
@@ -1275,7 +1277,12 @@ class Conversation:
             if decision.kind == "continue" and tools_fp != self.tools_fp:
                 decision.kind, why = "replay", "tool list changed"  # fixed per session
             elif decision.kind == "continue" and f"{model or ''}|{thinking or ''}" != self.model:
-                decision.kind, why = "replay", "model or thinking level changed"
+                # Issue #180: the official server records mid-session model/thinking selections and
+                # rebuilds its agent at the start of the next turn with the persisted trajectory
+                # (verified live on agy_acp_server 1.5.2), so attempt the switch in place;
+                # _switch_in_place degrades to the replay path on any RPC failure. A tools_fp
+                # change above stays an unconditional replay.
+                decision.kind, why = "switch", "model or thinking level changed"
             if decision.kind == "resume_held" and self.session is not None and not self.handed and self.view.live:
                 # The held calls were already answered and that step is still running: this is a duplicate of the
                 # request being served. Never retire the live step for it (that would fail the original request):
@@ -1361,6 +1368,18 @@ class Conversation:
                 self.guard, self.guard_refusals = set(), 0
                 self.view = _inflight_view(messages)
                 self._start_prompt(gen, render_delta(decision.delta, self.images, self._seen_sys_msgs))
+            elif decision.kind == "switch":
+                # Issue #180: the switch RPC runs in finish(), OUTSIDE self.lock (the lock contract
+                # forbids blocking cancel on I/O); begin() only claims the turn state the continue
+                # branch would, minus the prompt start.
+                gen = self.gen
+                self._turn_session_id = req_session_id
+                self._turn_model = req_model
+                self.nudged = False
+                self.guard, self.guard_refusals = set(), 0
+                self.view = _inflight_view(messages)  # busy semantics match the continue branch
+                need_switch = True
+                switch_delta = decision.delta
             else:  # supersede / replay
                 pending_usage = self._retire("superseded" if decision.kind == "supersede" else "replay")
                 gen = self.gen
@@ -1372,20 +1391,79 @@ class Conversation:
         # Durable usage writes run OUTSIDE self.lock (never file I/O under the
         # conversation lock; the lock contract forbids blocking cancel on I/O).
         self._flush_usage(pending_usage)
-        return {"gen": gen, "need_open": need_open, "messages": messages, "tools": tools, "model": model,
+        return {"gen": gen, "need_open": need_open, "need_switch": need_switch, "switch_delta": switch_delta,
+                "messages": messages, "tools": tools, "model": model,
                 "tools_fp": tools_fp, "token": token, "thinking": thinking}
 
     def finish(self, h: dict, on_open: Callable[[], None] | None = None) -> dict:
-        """Open the session if ``begin`` asked for it, then wait for the step result. ``on_open`` runs once the open
-        attempt is over (success or failure); the gateway uses it to release its child-cap slot."""
+        """Open the session (or attempt the in-place switch) if ``begin`` asked for it, then wait for the step
+        result. ``on_open`` runs once the open/switch attempt is over (success or failure); the gateway uses it
+        to release its child-cap slot."""
+        gen = h["gen"]
         try:
             if h["need_open"]:
-                self._open_interruptibly(h["gen"], h["messages"], h["tools"], h["model"], h["tools_fp"], h["token"],
+                self._open_interruptibly(gen, h["messages"], h["tools"], h["model"], h["tools_fp"], h["token"],
                                          h["thinking"])
+            elif h.get("need_switch"):
+                gen = self._switch_in_place(h)
         finally:
             if on_open is not None:
                 on_open()
-        return self._await(h["messages"], h["gen"], h["token"])
+        return self._await(h["messages"], gen, h["token"])
+
+    def _switch_in_place(self, h: dict) -> int:
+        """Issue #180: attempt the mid-session model/thinking switch OUTSIDE self.lock.
+
+        The official server (verified live on agy_acp_server 1.5.2) validates the selection
+        against the session's offered surface, records it, persists it to the session sidecar,
+        and rebuilds its agent at the start of the next turn with the persisted trajectory —
+        so a successful switch continues on the same session without a replay. Any RPC failure
+        (or state movement during the RPC) degrades to the fail-closed replay path. Returns the
+        generation ``finish`` must await.
+        """
+        session: AcpSession | None = None
+        with self.lock:
+            if (not self.closed and self.gen == h["gen"] and self.session is not None
+                    and not h["token"].is_set()):
+                session = self.session
+        picked: str | None = None
+        if session is not None and ((h["model"] or "").strip() or (h["thinking"] or "").strip()):
+            # A switch that expresses nothing (no model, no thinking level) has no wire-observable
+            # target; the replay yields creation-time semantics (server defaults) instead.
+            try:
+                picked = switch_model(session.conn, session, h["model"] or "", h["thinking"])
+            except Exception as exc:  # noqa: BLE001 - any RPC failure degrades to replay
+                logger.warning("acp-mcp: in-place switch to %s|%s failed (%s: %s); replaying instead",
+                               h["model"] or "-", h["thinking"] or "-", type(exc).__name__, exc)
+        if picked is not None and session is not None:
+            pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
+            with self.lock:
+                if (self.gen == h["gen"] and self.session is session and not self.closed
+                        and not h["token"].is_set()):
+                    session.effective_model = picked
+                    self.model = f"{h['model'] or ''}|{h['thinking'] or ''}"
+                    _, pending_usage = self._rebind_session_usage(
+                        session, self._turn_session_id,
+                        picked or self._turn_model or "antigravity-acp",
+                    )
+                    self._start_prompt(self.gen,
+                                       render_delta(h["switch_delta"], self.images, self._seen_sys_msgs))
+            self._flush_usage(pending_usage)
+            return h["gen"]
+        # The switch is no longer possible (state moved on) or the RPC failed: fail closed into
+        # the existing replay path. A moved state leaves the new owner untouched; _await then
+        # surfaces the cancel/supersede.
+        pending_usage = []
+        gen = h["gen"]
+        with self.lock:
+            if not self.closed and not h["token"].is_set() and self.gen == h["gen"]:
+                pending_usage = self._retire("replay")
+                gen = self.gen
+        self._flush_usage(pending_usage)
+        if gen != h["gen"]:
+            self._open_interruptibly(gen, h["messages"], h["tools"], h["model"], h["tools_fp"], h["token"],
+                                     h["thinking"])
+        return gen
 
     def _open_interruptibly(self, gen: int, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
                             model: str | None, tools_fp: str, token: threading.Event,

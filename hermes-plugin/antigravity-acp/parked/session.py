@@ -74,6 +74,9 @@ class AcpSession:
         self._usage_step_seq = 0
         self._pending_usage: collections.deque[tuple[dict[str, Any], str, str, str, int]] = collections.deque()
         self.effective_model = ""
+        # Issue #180: the session/new model surface (models + configOptions), cached so a
+        # mid-session switch resolves against the same ids the server authored at creation.
+        self.surface: dict[str, Any] = {}
 
     @property
     def prompt_active(self) -> bool:
@@ -187,6 +190,8 @@ def new_session(
         timeout=60.0,
     )
     session = AcpSession(conn, str(result["sessionId"]), gate)
+    session.surface = {"models": result.get("models") or {},
+                       "configOptions": result.get("configOptions") or []}
 
     def on_update(update: dict[str, Any]) -> None:
         gate.observe_update(update)
@@ -300,3 +305,17 @@ def _set_model(conn: AcpConnection, session_id: str, new_result: dict[str, Any],
             )
             return
     conn.request("session/set_model", {"sessionId": session_id, "modelId": model}, timeout=30.0)
+
+
+def switch_model(conn: AcpConnection, session: AcpSession, model: str, thinking: str | None) -> str:
+    """Issue #180: re-select model/thinking on a LIVE session against its cached surface.
+
+    Resolution and RPC routing are identical to session creation (``select_model``), so the
+    #158 composite-id precedence and the two-surface routing carry over unchanged. The
+    official server (verified live on agy_acp_server 1.5.2) validates the selection against
+    the session's offered surface, records it, persists it to the session sidecar, and
+    rebuilds its agent at the start of the next turn with the persisted trajectory — no
+    replay needed. Raises ``AcpError`` on any RPC failure; the caller degrades to the replay
+    path (fail-closed).
+    """
+    return select_model(conn, session.session_id, session.surface, model, thinking)

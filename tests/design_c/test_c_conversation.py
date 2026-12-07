@@ -52,8 +52,8 @@ def test_two_hop_turn_is_one_prompt_then_continue_sends_only_the_delta(tmp_path)
         ev = events(log)
         assert [e["n"] for e in ev if e["ev"] == "prompt"] == [0]  # one ACP prompt for the whole turn
         assert [e["text"] for e in ev if e["ev"] == "answer"] == ["A", "B"]
-        assert "SYS-MARK" in ev[1]["text"]  # system band in the prompt, no append
-        meta = ev[0]["meta"]["antigravity"]
+        assert "SYS-MARK" in next(e for e in ev if e["ev"] == "prompt")["text"]  # system band in the prompt, no append
+        meta = next(e for e in ev if e["ev"] == "new")["meta"]["antigravity"]
         assert set(meta) == {"disabledTools", "eagerMcpServers", "mcpMaxOutputBytes"}  # no systemPrompt append
         assert meta["eagerMcpServers"][0].startswith("hermes-")
         msgs += [{"role": "assistant", "content": "both fine (as stored by Hermes)"},
@@ -422,14 +422,18 @@ def test_native_tool_update_trips_and_cancels(tmp_path):
         conv.close()
 
 
-def test_model_change_forces_a_fresh_session(tmp_path):
+def test_model_change_switches_in_place_on_the_live_session(tmp_path):
+    # Issue #180: a model change mid-conversation re-selects on the live session when the
+    # server accepts the switch; the fail-closed replay fallback is pinned in the media tests.
     conv, log = make_conv(tmp_path, [[{"text": "one"}], [{"text": "two"}]])
     try:
         msgs = [SYS, U1]
         conv.run(msgs, TOOLS, "m1")
         msgs += [{"role": "assistant", "content": "one"}, {"role": "user", "content": "next"}]
         conv.run(msgs, TOOLS, "m2")
-        assert len({e["sid"] for e in events(log) if e["ev"] == "prompt"}) == 2
+        ev = events(log)
+        assert len({e["sid"] for e in ev if e["ev"] == "prompt"}) == 1
+        assert any(e["ev"] == "set_model" and e.get("modelId") == "m2" for e in ev)
     finally:
         conv.close()
 

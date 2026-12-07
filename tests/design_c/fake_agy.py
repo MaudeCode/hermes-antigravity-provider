@@ -10,9 +10,12 @@ steps: {"call": {"name": str, "arguments": {...}}}  POST tools/call to the sessi
        {"error": {...}}                               JSON-RPC error reply for the prompt (provider-failure shape; ends the turn)
        {"foreign": true}                              a tool_call update that is not ours (native tool running)
        {"refused_native": true}                       a native tool tried and refused (pending -> failed)
+available_models     models.availableModels list passed through by session/new
+config_options       configOptions list passed through by session/new
+reject_mid_session_switch  refuse session/set_model / session/set_config_option once the session has prompted
 Prompts are numbered across fake processes (counted from the log), so a respawned child continues the script.
 A prompt with no script entry answers "ok". session/cancel ends the in-flight prompt with stopReason cancelled.
-The log file gets one JSON line per event: {"ev": "prompt"|"new"|"answer"|"cancel", ...}.
+The log file gets one JSON line per event: {"ev": "prompt"|"new"|"answer"|"cancel"|"set_model"|"set_config_option", ...}.
 """
 
 import json
@@ -27,7 +30,7 @@ for _info_line in B.get("startup_stderr", []):
     sys.stderr.write(_info_line + "\n")
 sys.stderr.flush()
 lock = threading.Lock()
-state = {"sessions": {}, "n_prompt": 0, "inflight": None, "next_sid": 0, "client_pending": {}}
+state = {"sessions": {}, "n_prompt": 0, "inflight": None, "next_sid": 0, "client_pending": {}, "prompted": set()}
 
 
 def _call_client(method, params, *, cancel_after=None):
@@ -185,6 +188,8 @@ def main():
             result: dict = {"sessionId": sid}
             if B.get("available_models") is not None:
                 result["models"] = {"availableModels": B["available_models"]}
+            if B.get("config_options") is not None:
+                result["configOptions"] = B["config_options"]
             reply = {"jsonrpc": "2.0", "id": rid, "result": result}
             if B.get("new_delay"):
                 threading.Timer(float(B["new_delay"]), emit, args=(reply,)).start()
@@ -193,11 +198,22 @@ def main():
                     update(sid, {"sessionUpdate": "usage_update", **B["pre_prompt_usage"]})
                 emit(reply)
         elif method in ("session/set_model", "session/set_config_option"):
-            if B.get("pre_prompt_usage") is not None and params.get("sessionId"):
-                update(params["sessionId"], {"sessionUpdate": "usage_update", **B["pre_prompt_usage"]})
+            sid_q = params.get("sessionId")
+            if B.get("reject_mid_session_switch") and sid_q in state["prompted"]:
+                emit({"jsonrpc": "2.0", "id": rid,
+                      "error": {"code": -32602, "message": "switch not allowed mid-session"}})
+                continue
+            if method == "session/set_model":
+                log(ev="set_model", sid=sid_q, modelId=params.get("modelId"))
+            else:
+                log(ev="set_config_option", sid=sid_q, configId=params.get("configId"),
+                    value=params.get("value"))
+            if B.get("pre_prompt_usage") is not None and sid_q:
+                update(sid_q, {"sessionUpdate": "usage_update", **B["pre_prompt_usage"]})
             emit({"jsonrpc": "2.0", "id": rid, "result": {}})
         elif method == "session/prompt":
             sid = params["sessionId"]
+            state["prompted"].add(sid)
             text = "".join(b.get("text", "") for b in params["prompt"] if b.get("type") == "text")
             images = [b.get("mimeType") for b in params["prompt"] if b.get("type") == "image"]
             n = sum(1 for line in open(LOG) if '"ev": "prompt"' in line) if LOG and __import__("os").path.exists(LOG) else 0

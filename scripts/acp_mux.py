@@ -284,6 +284,10 @@ QUOTA_COOLDOWN = float(os.environ.get("ACP_MUX_QUOTA_COOLDOWN", "900"))
 # Cached lane capabilities older than this never join the fleet-wide picker
 # surface served on session/new; a lane re-observes them on its next session.
 MODEL_CAPABILITY_STALE_SECONDS = 86400.0
+# Effort-qualified agy composite model-id suffixes, ascending.  Mirrors the
+# plugin's parked/session.py THINKING_LEVELS; the shipped mux bundle is
+# self-contained and must not import from the plugin tree.
+THINKING_LEVELS = ("low", "medium", "high", "xhigh")
 CRASH_COOLDOWN = float(os.environ.get("ACP_MUX_CRASH_COOLDOWN", "60"))
 
 _DEFAULT_AFFINITY_TTL_SECONDS = 24 * 60 * 60
@@ -2873,6 +2877,19 @@ def _extract_unsupported_model_id(detail: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _effort_sibling_ids(base: str, cached: list[str]) -> list[str]:
+    """Cached ``<base>-<level>`` ids for each entry of ``THINKING_LEVELS``.
+
+    Mirrors ``parked/session.py``'s ``effort_groups()``: a group needs 2+ variants and a base
+    that is itself offered is a real model. Callers therefore consult this only when exact
+    membership misses and the requested key carries no effort suffix of its own.
+    """
+    if not base:
+        return []
+    present = {str(m).strip() for m in cached if isinstance(m, str)}
+    return [f"{base}-{level}" for level in THINKING_LEVELS if f"{base}-{level}" in present]
+
+
 def _evict_account_model(
     home: str,
     label: str,
@@ -2895,6 +2912,30 @@ def _evict_account_model(
         record = dict(current) if isinstance(current, dict) else {}
         record.setdefault("label", label)
         record.setdefault("home", home)
+        raw_models = record.get("models")
+        cached = (
+            [str(m).strip() for m in raw_models if isinstance(m, str) and str(m).strip()]
+            if isinstance(raw_models, list)
+            else []
+        )
+        # A collapsed base id is synthetic: the server never offers it as a real model, so
+        # recording it would leave excluded_models noise contradicting the cached sibling
+        # group. Prefer the real model id named in the error detail when it is actually
+        # cached; otherwise there is nothing to invalidate — skip without recording.
+        if (
+            target not in cached
+            and target.rpartition("-")[2] not in THINKING_LEVELS
+            and len(_effort_sibling_ids(target, cached)) >= 2
+        ):
+            real = _extract_unsupported_model_id(detail)
+            if real and real != target and real in cached:
+                target = real
+            else:
+                _log(
+                    f"model-cache-evict {label}: skipped synthetic collapsed base "
+                    f"model={target} reason=model-unsupported"
+                )
+                return False
         if isinstance(record.get("models"), list):
             record["models"] = [
                 str(m).strip()
@@ -3282,11 +3323,26 @@ def _pick_account(
                 else set()
             )
             is_excluded = bool(model_key and model_key in excluded)
+            # Collapsed base ids (Parked-MCP ``collapse_effort_models``) never appear verbatim in
+            # a lane's cache: effort grouping only happens when the server does not offer ``<base>``
+            # itself. Match the requested base against 2+ cached ``<base>-<level>`` siblings
+            # (mirroring parked/session.py's effort_groups()) so affinity pinning and lru/quota
+            # ranking keep working instead of every spawn degrading to the model-probe path.
+            sibling_support = bool(
+                model_key
+                and has_cache
+                and model_key not in cached
+                and not is_excluded
+                and model_key.rpartition("-")[2] not in THINKING_LEVELS
+                and len(_effort_sibling_ids(model_key, cached)) >= 2
+            )
             supports = (not model_key) or (
-                has_cache and model_key in cached and not is_excluded
+                (has_cache and model_key in cached and not is_excluded) or sibling_support
             )
             known_unsupported = bool(
-                model_key and ((has_cache and model_key not in cached) or is_excluded)
+                model_key
+                and not supports
+                and ((has_cache and model_key not in cached) or is_excluded)
             )
             observed_at = _finite_stamp(record.get("models_observed_at", 0))
             return (

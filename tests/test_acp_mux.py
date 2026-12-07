@@ -1455,6 +1455,290 @@ def test_legacy_state_compat_and_stalest_probe_for_new_model(tmp_path):
         acp_mux.REGISTRY_PATH, acp_mux.STATE_PATH = old_registry, old_state
 
 
+def test_collapsed_base_id_matches_effort_sibling_group(env):
+    sib = env / "sib"
+    plain = env / "plain"
+    single = env / "single"
+    for d in (sib, plain, single):
+        d.mkdir()
+    _registry(env, [
+        {"home": str(sib), "label": "sib", "priority": 0},
+        {"home": str(plain), "label": "plain", "priority": 0},
+        {"home": str(single), "label": "single", "priority": 0},
+    ])
+    Path(acp_mux.STATE_PATH).write_text(json.dumps({
+        "version": 1,
+        "cursor": {},
+        "accounts": {
+            _health_key("sib", sib): {
+                "models": [
+                    "fake-model-shared",
+                    "fake-model-a-low",
+                    "fake-model-a-medium",
+                    "fake-model-a-high",
+                ],
+                "models_observed_at": 100.0,
+            },
+            _health_key("plain", plain): {
+                "models": ["fake-model-shared"],
+                "models_observed_at": 100.0,
+            },
+            _health_key("single", single): {
+                "models": ["fake-model-shared", "fake-model-b-low"],
+                "models_observed_at": 100.0,
+            },
+        },
+        "affinities": {},
+    }))
+
+    # A collapsed base id matches the lane holding 2+ effort siblings of that base.
+    _, label, reason = acp_mux._pick_account(now=200.0, model="fake-model-a")
+    assert label == "sib"
+    assert reason == "priority"
+
+    # A singleton suffixed family is not a group: the request keeps the legacy probe path.
+    _, _, singleton_reason = acp_mux._pick_account(now=201.0, model="fake-model-b")
+    assert singleton_reason == "model-probe"
+
+
+def test_collapsed_base_id_keeps_exact_match_and_suffixed_id_semantics(env):
+    exact = env / "exact"
+    sib = env / "sib"
+    for d in (exact, sib):
+        d.mkdir()
+    _registry(env, [
+        {"home": str(exact), "label": "exact", "priority": 0},
+        {"home": str(sib), "label": "sib", "priority": 0},
+    ])
+    Path(acp_mux.STATE_PATH).write_text(json.dumps({
+        "version": 1,
+        "cursor": {},
+        "accounts": {
+            _health_key("exact", exact): {
+                # The server offers the bare base itself: a real model, never a collapsed group.
+                "models": ["fake-model-a", "fake-model-a-low", "fake-model-a-high"],
+                "models_observed_at": 100.0,
+            },
+            _health_key("sib", sib): {
+                "cooldown_until": 9999.0,
+                "models": ["fake-model-a-low", "fake-model-a-high"],
+                "models_observed_at": 100.0,
+            },
+        },
+        "affinities": {},
+    }))
+
+    # The verbatim-base lane supports the request through exact membership; the cooling
+    # sibling-only lane cannot interfere.
+    _, label, reason = acp_mux._pick_account(now=200.0, model="fake-model-a")
+    assert label == "exact"
+    assert reason == "priority"
+
+    # An effort-suffixed request id is an explicit composite choice: it is never
+    # reinterpreted as a collapsed base, so the legacy probe path still answers it.
+    Path(acp_mux.STATE_PATH).write_text(json.dumps({
+        "version": 1,
+        "cursor": {},
+        "accounts": {
+            _health_key("exact", exact): {
+                "models": ["fake-model-a-high-low", "fake-model-a-high-medium"],
+                "models_observed_at": 100.0,
+            },
+            _health_key("sib", sib): {
+                "models": ["fake-model-shared"],
+                "models_observed_at": 100.0,
+            },
+        },
+        "affinities": {},
+    }))
+    _, _, suffixed_reason = acp_mux._pick_account(now=201.0, model="fake-model-a-high")
+    assert suffixed_reason == "model-probe"
+
+
+def test_collapsed_base_id_preserves_affinity_pin(env):
+    sib = env / "sib"
+    pro = env / "pro"
+    for d in (sib, pro):
+        d.mkdir()
+    _registry(env, [
+        {"home": str(sib), "label": "sib", "priority": 0},
+        {"home": str(pro), "label": "pro", "priority": 0},
+    ])
+    digest = acp_mux._affinity_digest("conv-collapse")
+    Path(acp_mux.STATE_PATH).write_text(json.dumps({
+        "version": 1,
+        "cursor": {},
+        "accounts": {
+            _health_key("sib", sib): {
+                "models": ["fake-model-shared", "fake-model-a-low", "fake-model-a-high"],
+                "models_observed_at": 100.0,
+            },
+            _health_key("pro", pro): {
+                "models": ["fake-model-shared", "fake-model-pro"],
+                "models_observed_at": 100.0,
+            },
+        },
+        "affinities": {
+            digest: {
+                "account_key": _health_key("sib", sib),
+                "selected_key": _health_key("sib", sib),
+                "updated_at": 100.0,
+            }
+        },
+    }))
+
+    # Multi-turn: the pinned conversation keeps its lane while a collapsed base id is
+    # requested — sibling matching feeds the affinity branch instead of degrading every
+    # spawn to model-probe.
+    for turn, now in enumerate((150.0, 151.0), start=1):
+        _, label, reason = acp_mux._pick_account(
+            now=now, affinity="conv-collapse", pin_affinity=True, model="fake-model-a",
+        )
+        assert label == "sib", turn
+        assert reason == "affinity", turn
+
+    # A model the pinned lane does not support still fails over cleanly.
+    _, failover_label, failover_reason = acp_mux._pick_account(
+        now=152.0, affinity="conv-collapse", pin_affinity=True, model="fake-model-pro",
+    )
+    assert failover_label == "pro"
+    assert failover_reason == "affinity-failover"
+
+
+def test_collapsed_base_id_rotates_by_lru_not_model_probe(env):
+    a = env / "a"
+    b = env / "b"
+    for d in (a, b):
+        d.mkdir()
+    _registry_strategy(env, [
+        {"home": str(a), "label": "a", "priority": 0},
+        {"home": str(b), "label": "b", "priority": 0},
+    ], "lru")
+    Path(acp_mux.STATE_PATH).write_text(json.dumps({
+        "version": 1,
+        "cursor": {},
+        "accounts": {
+            _health_key("a", a): {
+                "models": ["fake-model-shared", "fake-model-a-low", "fake-model-a-high"],
+                "models_observed_at": 100.0,
+            },
+            _health_key("b", b): {
+                "models": ["fake-model-shared", "fake-model-a-medium", "fake-model-a-xhigh"],
+                "models_observed_at": 100.0,
+            },
+        },
+        "affinities": {},
+    }))
+
+    picks = [
+        acp_mux._pick_account(now=100.0 + index, model="fake-model-a")[1:]
+        for index in range(2)
+    ]
+    # Both lanes match the collapsed base through sibling groups; lru ranks by
+    # last_selected (idle tie breaks by registry order) instead of probing.
+    assert picks == [("a", "lru"), ("b", "lru")]
+
+
+def test_collapsed_base_cooldown_probe_prefers_sibling_lane(env):
+    sib = env / "sib"
+    none = env / "none"
+    for d in (sib, none):
+        d.mkdir()
+    _registry(env, [
+        {"home": str(sib), "label": "sib", "priority": 0},
+        {"home": str(none), "label": "none", "priority": 0},
+    ])
+    Path(acp_mux.STATE_PATH).write_text(json.dumps({
+        "version": 1,
+        "cursor": {},
+        "accounts": {
+            _health_key("sib", sib): {
+                # Later cooldown, but the sibling group proves support: the all-cooling
+                # probe must rank known-supported lanes ahead of known-unsupported ones.
+                "cooldown_until": 900.0,
+                "models": ["fake-model-a-low", "fake-model-a-high"],
+                "models_observed_at": 100.0,
+            },
+            _health_key("none", none): {
+                "cooldown_until": 500.0,
+                "models": ["fake-model-shared"],
+                "models_observed_at": 100.0,
+            },
+        },
+        "affinities": {},
+    }))
+
+    _, label, reason = acp_mux._pick_account(now=200.0, model="fake-model-a")
+    assert label == "sib"
+    assert reason == "cooldown-probe"
+
+
+def test_evict_collapsed_base_id_stays_consistent_with_sibling_cache(env):
+    a = env / "a"
+    b = env / "b"
+    for d in (a, b):
+        d.mkdir()
+    home_a, home_b = str(a), str(b)
+
+    def _state(accounts: dict) -> None:
+        Path(acp_mux.STATE_PATH).write_text(json.dumps({
+            "version": 1,
+            "cursor": {},
+            "accounts": accounts,
+            "affinities": {},
+        }))
+
+    def _record(label: str, home: str) -> dict:
+        return json.loads(Path(acp_mux.STATE_PATH).read_text())["accounts"][_health_key(label, home)]
+
+    _state({
+        _health_key("a", home_a): {
+            "models": ["fake-model-a-low", "fake-model-a-high", "fake-model-a-xhigh"],
+            "models_observed_at": 100.0,
+        },
+        _health_key("b", home_b): {
+            "models": ["fake-model-b-low"],
+            "models_observed_at": 100.0,
+        },
+    })
+
+    # A synthetic collapsed base id is not a real server model: an unsupported error
+    # naming only the base must not leave exclusion noise against the sibling cache.
+    assert acp_mux._evict_account_model(
+        home_a, "a", "fake-model-a",
+        detail="model 'fake-model-a' is not supported", now=200.0,
+    ) is False
+    rec = _record("a", home_a)
+    assert rec["models"] == ["fake-model-a-low", "fake-model-a-high", "fake-model-a-xhigh"]
+    assert not rec.get("excluded_models")
+    assert "skipped synthetic" in Path(acp_mux.LOG_PATH).read_text()
+
+    # When the error names a cached sibling, that real model is evicted instead and
+    # the base stays matchable while 2+ siblings remain.
+    assert acp_mux._evict_account_model(
+        home_a, "a", "fake-model-a",
+        detail="model 'fake-model-a-high' is not supported", now=201.0,
+    ) is True
+    rec = _record("a", home_a)
+    assert rec["models"] == ["fake-model-a-low", "fake-model-a-xhigh"]
+    assert rec["excluded_models"] == ["fake-model-a-high"]
+
+    _registry(env, [
+        {"home": home_a, "label": "a", "priority": 0},
+        {"home": home_b, "label": "b", "priority": 0},
+    ])
+    _, label, reason = acp_mux._pick_account(now=300.0, model="fake-model-a")
+    assert label == "a"
+    assert reason != "model-probe"
+
+    # Genuinely unknown and singleton-family ids keep the legacy exclusion recording.
+    assert acp_mux._evict_account_model(home_a, "a", "fake-model-new", detail="", now=400.0) is True
+    assert acp_mux._evict_account_model(home_b, "b", "fake-model-b", detail="", now=401.0) is True
+    accounts = json.loads(Path(acp_mux.STATE_PATH).read_text())["accounts"]
+    assert "fake-model-new" in accounts[_health_key("a", home_a)]["excluded_models"]
+    assert "fake-model-b" in accounts[_health_key("b", home_b)]["excluded_models"]
+
+
 def test_doctor_refresh_models_warms_cache_and_prefilters_first_request(tmp_path):
     promo = tmp_path / "promo"
     pro = tmp_path / "pro"

@@ -34,7 +34,7 @@ config_schema:
     type: bool
     default: false
     label: "Parked: collapse effort model variants"
-    description: "List -low/-medium/-high/-xhigh sibling models as one base model and pick the sibling from the request reasoning effort or thinking level (Parked-MCP only). Note: changing reasoning effort mid-conversation keeps the same picker model ID (so Hermes' model-switch context warning will not trigger), but Parked-MCP still opens a fresh ACP session and replays accumulated context from scratch. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS=1."
+    description: "List -low/-medium/-high/-xhigh sibling models as one base model and pick the sibling from the request reasoning effort or thinking level (Parked-MCP only). Note: changing reasoning effort mid-conversation keeps the same picker model ID (so Hermes' model-switch context warning will not trigger), but Parked-MCP still opens a fresh ACP session and replays accumulated context from scratch. Multi-account mux compatibility: the multiplexer matches a collapsed base id against each lane's cached effort-sibling group (2+ variants), preserving ACP_MUX_MODEL pre-filtering, affinity pinning, and lru and quota-aware routing. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS=1."
   max_idle_warm:
     type: int
     default: 4

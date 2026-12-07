@@ -24,6 +24,7 @@ import importlib.util
 import inspect
 import json
 import logging
+import os
 import queue
 import re
 import secrets
@@ -35,11 +36,12 @@ import time
 import unicodedata
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, TypeGuard
 
 from . import plugin_config as _plugin_config
 from ._hermes_seam import get_runtime_session_env
-from ._upstream import _AUTH_RE, _RATE_LIMIT_RE
+from ._upstream import _AUTH_RE, _RATE_LIMIT_RE, get_hermes_home
 from .acp_connection import AcpConnection, AcpError, AcpProcessExit
 from .usage_contract import (
     estimate_tokens,
@@ -80,6 +82,27 @@ IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
 MAX_SESSIONS_PER_CONN_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
 MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"
+
+# Issue #170: the dedicated per-conversation working directory used to be created under
+# TMPDIR, which Hermes points at the pruned ``cache/scratch`` tree. An empty directory that
+# is never written to reads as idle after SCRATCH_MAX_IDLE_HOURS, so the host pruner deletes
+# the entry and SIGTERMs the ACP child rooted in it -- permanently breaking the parked
+# conversation (every retry respawns on the deleted path). The directory now lives under the
+# Hermes home's cache tree, which nothing prunes, and ``_connection()`` recreates it on the
+# spawn path if it is nevertheless removed externally.
+ACP_CWD_PREFIX = "acp-mcp-cwd-"
+
+
+def _acp_cwd_root() -> Path:
+    """``<hermes home>/cache/acp-cwd`` -- the unpruned root for conversation working dirs."""
+    root = get_hermes_home() / "cache" / "acp-cwd"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return root
+
+
+def _make_acp_cwd() -> str:
+    """Create one empty dedicated working directory for a conversation (contract H1)."""
+    return tempfile.mkdtemp(prefix=ACP_CWD_PREFIX, dir=str(_acp_cwd_root()))
 
 
 def default_max_failovers() -> int:
@@ -1085,7 +1108,7 @@ class Conversation:
         self.cwd = cwd or (initial_conn.cwd if initial_conn is not None else None)
         self._owns_cwd = self.cwd is None or owns_cwd
         if self.cwd is None:
-            self.cwd = tempfile.mkdtemp(prefix="acp-mcp-cwd-")  # empty dedicated dir (H1)
+            self.cwd = _make_acp_cwd()  # empty dedicated dir (H1), outside the pruned scratch tree (#170)
         self.lock = threading.RLock()  # state only; never held while waiting on agy
         self._spawn_lock = threading.Lock()  # serialises child spawn (outside self.lock)
         self.events: queue.Queue[tuple[int, str, Any]] = queue.Queue()
@@ -1433,6 +1456,21 @@ class Conversation:
                         self.conn = None
                         self._conn_sessions = 0
                 conn.close()
+            # Issue #170: the dedicated cwd can be removed while no turn is running (a host
+            # scratch pruner used to delete the entry and SIGTERM the child rooted in it).
+            # Recreate it before spawning so the turn self-heals instead of failing every
+            # retry on the stale path. A caller-provided cwd is never recreated or
+            # redirected: only a directory this conversation created is ours to fix.
+            if self._owns_cwd and self.cwd is not None and not os.path.isdir(self.cwd):
+                missing = self.cwd
+                fresh = _make_acp_cwd()
+                with self.lock:
+                    if self.closed:
+                        shutil.rmtree(fresh, ignore_errors=True)
+                        raise CancelledByUser("conversation closed while recreating its working directory")
+                    self.cwd = fresh
+                logger.warning("acp-mcp: working directory %s was removed externally; recreated it as %s",
+                               missing, fresh)
             if self._spawn_accepts_model:
                 conn = self._spawn(self.key, self.cwd, model=req_model or None)
             else:

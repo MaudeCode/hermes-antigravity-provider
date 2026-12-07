@@ -37,8 +37,9 @@ and marked as not observed here — never guessed.
 
 ## 2. File and environment access scope
 
-- **Plugin:** reads and writes only its own state files under the selected
-  Hermes home (section 3). It requests no credential environment variables.
+- **Plugin:** reads and writes only its own state files and the per-conversation
+  working-directory root under the selected Hermes home (section 3). It requests
+  no credential environment variables.
 - **ACP file callbacks** enforce absolute paths, path-root containment,
   credential-root denial, and Hermes read-block/redaction checks for reads.
   A failing read policy call denies access. All ACP file-write callbacks are
@@ -92,6 +93,7 @@ and marked as not observed here — never guessed.
 |---|---|---|
 | `~/.hermes/cache/antigravity-acp-sessions.json` | Session-continuation checkpoints (native ACP session ID stored locally as-is for resume, plus context/request/response fingerprints) and additive `usage_totals` keyed by session identity. Usage telemetry hashes the native ID; the checkpoint does not. | 0600, atomic replace, 24 h TTL, bounded entries; override `HERMES_ANTIGRAVITY_ACP_STATE_FILE` / `HERMES_ANTIGRAVITY_ACP_STATE_TTL_SECONDS` / `HERMES_ANTIGRAVITY_ACP_STATE_MAX_ENTRIES` |
 | `~/.hermes/cache/antigravity-acp-native-limits.json` | Profile-neutral learned trajectory-limit observations | 0600, atomic replace, 7-day TTL; override `HERMES_ANTIGRAVITY_ACP_LIMIT_STATE_FILE` / `HERMES_ANTIGRAVITY_ACP_LIMIT_TTL_SECONDS` |
+| `~/.hermes/cache/acp-cwd/` | One empty dedicated working directory per Parked-MCP conversation (`acp-mcp-cwd-*`): the ACP subprocess cwd and its `session/new` workspace. Created when the conversation starts, removed when it closes, and recreated on demand if it is removed externally | 0700, empty by design, and outside the pruned `cache/scratch` tree, so host idle-pruning neither deletes a live conversation's directory nor signals the subprocess rooted in it (issue #170). A directory orphaned by a crashed host process is not swept automatically |
 | Provider tree + `install-provenance.json` | The canonical managed plugin file set (`scripts/deploy_hermes_profiles.py`) plus ownership metadata | Ownership refusal protects foreign/catalog trees (`docs/quick-start.md`) |
 | `~/.local/opt/antigravity-acp/<version>/` | Google's versioned server files as distributed | Managed by the installer; uninstall removes only these plus the managed launcher |
 

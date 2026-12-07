@@ -70,6 +70,19 @@ def _isolated_acp_usage_store(tmp_path, monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_hermes_home(tmp_path, monkeypatch):
+    """Issue #170: pin HERMES_HOME inside tmp_path.
+
+    Conversations now create their dedicated working directory under
+    ``<HERMES_HOME>/cache/acp-cwd`` (outside the pruned scratch tree). Without
+    this pin, a design_c test that builds a Conversation without an explicit
+    cwd would create directories in the runner's real home -- or fail closed
+    where the active Hermes home is unresolvable.
+    """
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+
+
 @pytest.fixture
 def planted_secrets(monkeypatch):
     names = ("DISCORD_BOT_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GH_TOKEN")

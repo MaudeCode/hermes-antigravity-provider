@@ -3,7 +3,9 @@
 import contextlib
 import contextvars
 import json
+import logging
 import os
+import shutil
 import sys
 import threading
 import subprocess
@@ -18,6 +20,7 @@ from antigravity_acp_mcp.conversation import (
     GUARD_TEXT,
     CancelledByUser,
     Conversation,
+    ProviderError,
     RateLimited,
     Registry,
     StepTimeout,
@@ -1688,3 +1691,78 @@ def test_resume_held_after_hermes_expanded_tool_call_batch_stays_on_same_prompt(
         assert len(prompts) == 2 and prompts[1]["sid"] == prompts[0]["sid"] and prompts[1]["text"] == "next step"
     finally:
         conv.close()
+
+
+# ---- Issue #170: per-conversation cwd lifecycle ------------------------------------------
+
+TOOLS2 = [{"type": "function",
+           "function": {"name": "fetch_b", "description": "fetch another key",
+                        "parameters": {"type": "object", "properties": {"k": {"type": "string"}}}}}]
+
+
+def test_default_cwd_root_outside_scratch(tmp_path, monkeypatch):
+    """The dedicated cwd is created under <HERMES_HOME>/cache/acp-cwd, not under TMPDIR."""
+    home = tmp_path / "home"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    conv = Conversation("k-cwd-root", lambda key, cwd: None)
+    try:
+        assert conv.cwd.startswith(str(home / "cache" / "acp-cwd") + os.sep)
+        assert os.path.basename(conv.cwd).startswith("acp-mcp-cwd-")
+        assert os.path.isdir(conv.cwd)
+        assert not conv.cwd.startswith(str(scratch))
+    finally:
+        conv.close()
+
+
+def test_missing_owned_cwd_recreated_before_spawn(tmp_path, caplog):
+    """Issue #170: an externally removed dedicated cwd is recreated before the respawn."""
+    conv, log = make_conv(tmp_path, [[{"text": "one"}]], max_sessions_per_conn=1)
+    try:
+        r1 = conv.run([SYS, U1], TOOLS, "m")
+        assert r1["text"] == "one"
+        old = conv.cwd
+        assert os.path.isdir(old)
+        shutil.rmtree(old)  # stand in for the host pruner deleting the dedicated directory
+        with caplog.at_level(logging.WARNING):
+            # The changed tool list forces the replay decision; the session cap forces the
+            # respawn, which is where the recreate-before-spawn guard runs.
+            r2 = conv.run([SYS, U1, {"role": "user", "content": "two"}], TOOLS2, "m")
+        assert r2["text"] == "ok"
+        assert conv.cwd != old and os.path.isdir(conv.cwd)
+        assert os.path.basename(conv.cwd).startswith("acp-mcp-cwd-")
+        assert any("removed externally" in rec.getMessage() for rec in caplog.records)
+    finally:
+        conv.close()
+
+
+def test_caller_cwd_not_redirected(tmp_path, monkeypatch):
+    """A caller-provided cwd removed externally fails loudly; it is never silently redirected."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    conv, log = make_conv(tmp_path, [[{"text": "one"}]], cwd=str(ws))
+    try:
+        shutil.rmtree(ws)
+        with pytest.raises(ProviderError) as ei:
+            conv.run([SYS, U1], TOOLS, "m")
+        assert "FileNotFoundError" in str(ei.value)
+        assert conv.cwd == str(ws)
+        assert not (home / "cache" / "acp-cwd").exists()
+    finally:
+        conv.close()
+
+
+def test_recreated_cwd_removed_on_close(tmp_path):
+    """The recreated directory keeps conversation ownership: close() removes it."""
+    conv, log = make_conv(tmp_path, [[{"text": "one"}]], max_sessions_per_conn=1)
+    conv.run([SYS, U1], TOOLS, "m")
+    shutil.rmtree(conv.cwd)
+    conv.run([SYS, U1, {"role": "user", "content": "two"}], TOOLS2, "m")
+    recreated = conv.cwd
+    assert os.path.isdir(recreated)
+    conv.close()
+    assert not os.path.isdir(recreated)

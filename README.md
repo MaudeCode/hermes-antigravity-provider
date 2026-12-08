@@ -32,7 +32,7 @@ or emulates Google OAuth tokens.
 | Standalone | [v0.12.1](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.12.1), ACP server 1.5.2 |
 | Hermes | `>=0.21.6` CI-proven floor; stable baseline v0.23.6 |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
-| Catalog (checked 2026-12-06) | Listed for Linux, macOS, and Windows at 0.10.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
+| Catalog (checked 2026-12-08) | Listed for Linux, macOS, and Windows at 0.12.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
 | Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction. No self-update; no redistribution. |
 | Live validation | Credential-free CI does not validate authentication or real inference. An earlier supervised canary returned a response; no published end-to-end authentication or inference result for this release. |
 | Usage | Both engines return only an adapter-local estimate in `completion.usage` (never server-reported figures); `/quota` is unavailable. |
@@ -97,7 +97,7 @@ a provider refusal does not roll back a completed server install.
 
 Do not use `scripts/install_acp.py install` for this step: the combined installer
 would attempt to manage catalog-owned provider files. Use Hermes plugin
-update/remove for those files. The catalog 0.10.0 and standalone 0.12.1 pins
+update/remove for those files. The catalog 0.12.0 and standalone 0.12.1 pins
 both use ACP server 1.5.2; always follow the catalog SHA rather than guessing.
 
 The server-only installer supports `--status`, `--verify`, and `--uninstall`.

@@ -11,7 +11,7 @@ from antigravity_acp_mcp.client import thinking_level
 from antigravity_acp_mcp.conversation import MAX_PROMPT_IMAGES, degenerate, render_delta, render_replay
 from antigravity_acp_mcp.matcher import classify, explain_mismatch, view_after
 from antigravity_acp_mcp.permission import PermissionGate
-from antigravity_acp_mcp.session import new_session
+from antigravity_acp_mcp.session import new_session, switch_model
 
 from ._support import FAKE_AGY as FAKE, SYS, TOOLS, asst, dump, events, make_conv
 
@@ -143,6 +143,59 @@ def test_thinking_selection(connect, model, thinking, expected, caplog):
         f"acp-mcp model selection: requested_model={model or '-'} "
         f"thinking={thinking or '-'} effective_model={expected_effective or '-'}"
     ) in caplog.text
+
+
+def test_picked_family_caps_a_stale_thought_surface(connect, monkeypatch):
+    # Issue #191 (live: the carbon family offered low/medium/high but never xhigh, while the
+    # session-new thought_level surface still listed xhigh for the default model): when the
+    # picked sibling cannot offer the requested level, the clamp must use the levels the
+    # picked model really offers -- force-sending the stale surface's value is refused.
+    monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    family = ["fake-model-d-low", "fake-model-d-medium", "fake-model-d-high"]
+    stale = [{"id": "thinking_level", "category": "thought_level",
+              "options": [{"value": v} for v in ("low", "medium", "high", "xhigh")]}]
+    conn = connect({"legacy_models": family, "config_options": stale})
+    session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                          model="fake-model-d", thinking="xhigh")
+    got = [(m, p.get("modelId") or p.get("value")) for m, p in calls(conn)]
+    assert got == [("session/set_model", "fake-model-d-high"),
+                   ("session/set_config_option", "high")]
+    assert session.effective_model == "fake-model-d-high"
+
+
+def test_narrow_stale_surface_never_downgrades_the_picked_family(connect, monkeypatch):
+    # Issue #191 review: the stale surface can be NARROWER than the picked family (a default
+    # model offering only low/medium while the family offers up to high). Clamping against the
+    # intersection would silently degrade the request from high to medium; the family levels
+    # the picker already resolved against are the authority.
+    monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    family = ["fake-model-d-low", "fake-model-d-medium", "fake-model-d-high"]
+    narrow = [{"id": "thinking_level", "category": "thought_level",
+               "options": [{"value": "low"}, {"value": "medium"}]}]
+    conn = connect({"legacy_models": family, "config_options": narrow})
+    session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
+                          model="fake-model-d", thinking="xhigh")
+    got = [(m, p.get("modelId") or p.get("value")) for m, p in calls(conn)]
+    assert got == [("session/set_model", "fake-model-d-high"),
+                   ("session/set_config_option", "high")]  # never the narrow surface's "medium"
+    assert session.effective_model == "fake-model-d-high"
+
+
+def test_switch_model_clamps_to_the_family_not_the_stale_surface(connect, monkeypatch):
+    # Issue #191 mid-session (issue #180 path): switch_model resolves against the cached
+    # session-new surface through the same select_model, so a narrow stale surface must not
+    # drag the picked family down there either.
+    monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    family = ["fake-model-d-low", "fake-model-d-medium", "fake-model-d-high"]
+    narrow = [{"id": "thinking_level", "category": "thought_level",
+               "options": [{"value": "low"}, {"value": "medium"}]}]
+    conn = connect({"legacy_models": family, "config_options": narrow})
+    session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()))
+    picked = switch_model(conn, session, "fake-model-d", "xhigh")
+    assert picked == "fake-model-d-high"
+    got = [(m, p.get("modelId") or p.get("value")) for m, p in calls(conn)]
+    assert got == [("session/set_model", "fake-model-d-high"),
+                   ("session/set_config_option", "high")]
 
 
 COLLAPSE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS"

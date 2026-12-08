@@ -489,14 +489,27 @@ def test_stdlib_yaml_parser_handles_apostrophes_skipped_lists_and_tabbed_blocks(
     assert pc.get_setting("thinking_level") == "high"
 
 
-def test_collapse_effort_models_default_config_and_env(monkeypatch, tmp_path) -> None:
+def test_collapse_effort_models_default_opt_out_and_env(monkeypatch, tmp_path) -> None:
     home = tmp_path / "hermes"
     _clear_acp_env(monkeypatch)
     _, pc = _load_standalone_parked(monkeypatch, home)
+    # Issue #185: collapsing is the default; nothing configured keeps it on.
+    assert pc.collapse_effort_models() is True
+
+    # An explicit config opt-out survives the default flip...
+    cfg = _write_config(
+        home,
+        "plugins:\n"
+        "  entries:\n"
+        "    antigravity-acp-provider:\n"
+        "      settings:\n"
+        "        collapse_effort_models: false\n",
+    )
     assert pc.collapse_effort_models() is False
 
-    _write_config(
-        home,
+    # ...and an explicit config true is honored as before.
+    _bump_write(
+        cfg,
         "plugins:\n"
         "  entries:\n"
         "    antigravity-acp-provider:\n"
@@ -504,8 +517,17 @@ def test_collapse_effort_models_default_config_and_env(monkeypatch, tmp_path) ->
         "        collapse_effort_models: true\n",
     )
     assert pc.collapse_effort_models() is True
-    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS", "0")
+
+    # Env wins over config: only "1" enables; 0/false/off opt out (shared bool-flag convention).
+    env = "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS"
+    monkeypatch.setenv(env, "0")
     assert pc.collapse_effort_models() is False
+    monkeypatch.setenv(env, "false")
+    assert pc.collapse_effort_models() is False
+    monkeypatch.setenv(env, "off")
+    assert pc.collapse_effort_models() is False
+    monkeypatch.setenv(env, "1")
+    assert pc.collapse_effort_models() is True
 
 
 def test_resolve_int_accepts_whole_number_float_and_rejects_fractional(

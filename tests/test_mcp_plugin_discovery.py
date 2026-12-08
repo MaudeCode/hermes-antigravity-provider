@@ -91,7 +91,7 @@ def test_discovery_returns_live_server_rows(monkeypatch):
     assert profile.fetch_models() == ["fake-model-a", "fake-model-b-high"]
 
 
-def test_effort_siblings_collapse_only_when_enabled(monkeypatch, tmp_path):
+def test_effort_siblings_collapse_by_default_and_honor_opt_out(monkeypatch, tmp_path):
     env = "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS"
     monkeypatch.delenv(env, raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -105,11 +105,8 @@ def test_effort_siblings_collapse_only_when_enabled(monkeypatch, tmp_path):
         {"modelId": "fake-model-d-low"},
         {"modelId": "fake-model-d-high"},
     ]})
-    server_ids = [r["id"] for r in profile.discover_models()]
-    assert len(server_ids) == 8  # default off
-
-    monkeypatch.setenv(env, "1")  # applies to the already-cached listing
-    assert profile.discover_models() == [
+    collapsed = profile.discover_models()
+    assert collapsed == [  # issue #185: collapsing is the default
         {"id": "fake-model-a", "label": "Fake Model A"},
         {"id": "fake-model-b-high", "label": "Fake Model B (High)"},
         {"id": "fake-model-c", "label": "Fake Model C"},
@@ -118,8 +115,15 @@ def test_effort_siblings_collapse_only_when_enabled(monkeypatch, tmp_path):
         {"id": "fake-model-d-high"},
     ]
 
+    monkeypatch.setenv(env, "0")  # an explicit opt-out applies to the already-cached listing
+    server_ids = [r["id"] for r in profile.discover_models()]
+    assert len(server_ids) == 8
+
+    monkeypatch.setenv(env, "1")
+    assert profile.discover_models() == collapsed
+
     monkeypatch.delenv(env)
-    assert [r["id"] for r in profile.discover_models()] == server_ids
+    assert profile.discover_models() == collapsed  # the default turns collapsing back on
 
 
 def test_discovery_skips_malformed_rows(monkeypatch):

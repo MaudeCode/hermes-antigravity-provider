@@ -149,31 +149,54 @@ COLLAPSE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS"
 GROUPED = ["fake-model-a-low", "fake-model-a-high", "fake-model-a-xhigh", "fake-model-b-high"]
 
 
-@pytest.mark.parametrize(("enabled", "model", "thinking", "current", "picked"), [
-    # off (default): a base id is passed through untouched
-    (False, "fake-model-a", "high", "", "fake-model-a"),
-    (False, "fake-model-a", None, "fake-model-a-high", "fake-model-a"),
-    # on: nearest offered sibling, ties to the lower level; effort beats currentModelId
-    (True, "fake-model-a", "high", "fake-model-a-low", "fake-model-a-high"),
-    (True, "fake-model-a", "medium", "", "fake-model-a-low"),
+@pytest.mark.parametrize(("opt_out", "model", "thinking", "current", "picked"), [
+    # explicit opt-out (env): a base id is passed through untouched
+    (True, "fake-model-a", "high", "", "fake-model-a"),
+    (True, "fake-model-a", None, "fake-model-a-high", "fake-model-a"),
+    # default on (issue #185): nearest offered sibling, ties to the lower level; effort beats currentModelId
+    (False, "fake-model-a", "high", "fake-model-a-low", "fake-model-a-high"),
+    (False, "fake-model-a", "medium", "", "fake-model-a-low"),
     # on, no effort: currentModelId if it is in the group, else the first offered sibling
-    (True, "fake-model-a", None, "fake-model-a-high", "fake-model-a-high"),
-    (True, "fake-model-a", None, "fake-model-b-high", "fake-model-a-low"),
+    (False, "fake-model-a", None, "fake-model-a-high", "fake-model-a-high"),
+    (False, "fake-model-a", None, "fake-model-b-high", "fake-model-a-low"),
     # on: a singleton is not a group
-    (True, "fake-model-b", None, "", "fake-model-b"),
+    (False, "fake-model-b", None, "", "fake-model-b"),
     # on: an offered composite id still wins over effort (#158)
-    (True, "fake-model-a-high", "low", "", "fake-model-a-high"),
+    (False, "fake-model-a-high", "low", "", "fake-model-a-high"),
 ])
-def test_collapsed_base_id_selection(connect, monkeypatch, enabled, model, thinking, current, picked):
-    if enabled:
-        monkeypatch.setenv(COLLAPSE_ENV, "1")
+def test_collapsed_base_id_selection(connect, monkeypatch, opt_out, model, thinking, current, picked):
+    if opt_out:
+        monkeypatch.setenv(COLLAPSE_ENV, "0")
     else:
-        monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+        monkeypatch.delenv(COLLAPSE_ENV, raising=False)  # collapsing is the default since issue #185
     conn = connect({"legacy_models": GROUPED, "current_model": current})
     session = new_session(conn, mcp_server=SERVER, gate=PermissionGate("hermes-deadbeef", set()),
                           model=model, thinking=thinking)
     assert [p["modelId"] for m, p in calls(conn) if m == "session/set_model"] == [picked]
     assert session.effective_model == picked
+
+
+def test_collapsed_base_id_effort_change_switches_in_place_by_default(tmp_path, monkeypatch):
+    # Issue #185 default-on meets the issue #180 in-place switch: the picker keeps the
+    # collapsed base id across effort changes, and the mid-session switch resolves the
+    # nearest sibling on the SAME live session — no fresh session/new, no history replay.
+    monkeypatch.delenv(COLLAPSE_ENV, raising=False)
+    conv, log = make_conv(tmp_path, [[{"text": "one"}], [{"text": "two"}], [{"text": "three"}]],
+                          behaviour_extra={"available_models": [{"modelId": m} for m in GROUPED]})
+    try:
+        msgs = [SYS, {"role": "user", "content": "q"}]
+        conv.run(msgs, TOOLS, "fake-model-a", thinking="low")
+        msgs += [{"role": "assistant", "content": "one"}, {"role": "user", "content": "next"}]
+        conv.run(msgs, TOOLS, "fake-model-a", thinking="high")
+        ev = events(log)
+        sids = [e["sid"] for e in ev if e["ev"] == "prompt"]
+        assert sids[0] == sids[1]
+        assert len([e for e in ev if e["ev"] == "new"]) == 1
+        assert [e.get("modelId") for e in ev if e["ev"] == "set_model"] == \
+            ["fake-model-a-low", "fake-model-a-high"]  # creation + exactly one in-place switch
+        assert conv.session.effective_model == "fake-model-a-high"
+    finally:
+        conv.close()
 
 
 def test_thinking_change_mid_conversation_switches_in_place(tmp_path):

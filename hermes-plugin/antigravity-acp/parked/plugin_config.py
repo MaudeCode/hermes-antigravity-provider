@@ -608,5 +608,15 @@ def resolve_bool_flag(
 
 
 def collapse_effort_models() -> bool:
-    """Opt-in (default off): present ``<base>-<level>`` sibling model ids as one ``<base>`` row."""
-    return resolve_bool_flag("collapse_effort_models", "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS")
+    """Opt-out (default on, issue #185): present ``<base>-<level>`` sibling model ids as one ``<base>`` row.
+
+    An explicit opt-out is never silently overridden: ``false`` under the plugin
+    settings in ``config.yaml``, or any non-``1`` value of
+    ``HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS`` (``0``/``false``/``off``
+    included, per the shared bool-flag parser convention), keeps collapsing disabled.
+    """
+    return resolve_bool_flag(
+        "collapse_effort_models",
+        "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS",
+        default=True,
+    )

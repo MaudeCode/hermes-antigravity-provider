@@ -178,7 +178,7 @@ Resolution precedence (strict):
 | Setting key | Type / Choices | Default | Environment override |
 |---|---|---|---|
 | `thinking_level` | `auto` / `low` / `medium` / `high` / `xhigh` | `"auto"` | `HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL` / `HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL` |
-| `collapse_effort_models` (Parked-MCP only) | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS` |
+| `collapse_effort_models` (Parked-MCP only) | `bool` | `true` | `HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS` |
 | `max_idle_warm` | `int` (>=0) | `4` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM` |
 | `idle_ttl_seconds` | `float` (>=0) | `1800.0` | `HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS` |
 | `max_sessions_per_conn` | `int` (>=1) | `3` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN` |
@@ -198,7 +198,9 @@ Resolution precedence (strict):
 | `trace` | `bool` | `false` | `HERMES_ANTIGRAVITY_ACP_TRACE` |
 | `trace_silence_seconds` | `float` (>0) | `60.0` | `HERMES_ANTIGRAVITY_ACP_TRACE_SILENCE_SECONDS` |
 
-> **Note (`collapse_effort_models` mid-thread effort changes):** When switching between explicit composite models in the picker, Hermes warns about accumulated context before changing models. With `collapse_effort_models` enabled, changing `reasoning_effort` mid-conversation keeps the same base model ID in the picker so that warning does not trigger—Parked-MCP re-selects on the live ACP session when thinking changes mid-conversation (the server records the selection and rebuilds its agent at the start of the next turn with the persisted trajectory, so no history replay); a fresh session with a full replay happens only when the tool list changes or the switch RPC fails.
+> **Note (`collapse_effort_models` opt-out):** Effort-model collapsing is on by default. To keep the individual `-low`/`-medium`/`-high`/`-xhigh` picker rows, set `collapse_effort_models: false` in the plugin settings or export `HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS=0` — per the shared bool-flag convention only `1` enables it and any other non-empty value (`0`, `false`, `off`, …) disables it, and an explicit opt-out is never silently overridden.
+
+> **Note (`collapse_effort_models` mid-thread effort changes):** When switching between explicit composite models in the picker, Hermes warns about accumulated context before changing models. With `collapse_effort_models` on (the default), changing `reasoning_effort` mid-conversation keeps the same base model ID in the picker so that warning does not trigger—Parked-MCP re-selects on the live ACP session when thinking changes mid-conversation (the server records the selection and rebuilds its agent at the start of the next turn with the persisted trajectory, so no history replay); a fresh session with a full replay happens only when the tool list changes or the switch RPC fails.
 
 > **Note (`collapse_effort_models` with multi-account mux):** The multiplexer matches a collapsed `<base>` model id against each lane's cached `<base>-{low,medium,high,xhigh}` sibling group (2+ variants, mirroring the plugin's grouping rule), so `ACP_MUX_MODEL` pre-filtering, `ACP_MUX_AFFINITY` pinning, and `lru`/quota-aware routing keep working when a collapsed base id is requested. Effort-suffixed composite ids and singleton families keep exact-match semantics, and an unsupported-model error naming only the synthetic base id is not recorded in `excluded_models`—the real rejected sibling named in the error is evicted instead.
 

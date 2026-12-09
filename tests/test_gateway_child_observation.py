@@ -26,11 +26,11 @@ def _load():
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
     import gateway_cli_envelope
-    from gateway_process_policy import PRUNE_BODY
-    return gateway_cli_envelope, PRUNE_BODY
+    from gateway_process_policy import PRUNE_BODY, TRAMPOLINE
+    return gateway_cli_envelope, PRUNE_BODY, TRAMPOLINE
 
 
-envelope, PRUNE_BODY = _load()
+envelope, PRUNE_BODY, TRAMPOLINE = _load()
 
 
 class AuditMkdirTests(unittest.TestCase):
@@ -155,6 +155,31 @@ class ChildLedgerTests(unittest.TestCase):
         forged = self.scratch_argv()
         forged[5] = str(self.root / "elsewhere")
         self.assertEqual("other", self.ledger.observe(_FakePopen(4106, forged))["kind"])
+        self.assertEqual([], self.ledger.housekeeping())
+
+    def test_verified_trampoline_scratch_launch_reports_its_inner_target(self):
+        # The v1.0.0 hand_to_init wrapper prepends exactly four tokens before the
+        # identical direct-form argv; the receipt target must still be the inner
+        # scratch path (index 5 of the unwrapped argv), not a wrapper token.
+        argv = [sys.executable, "-I", "-c", TRAMPOLINE, *self.scratch_argv()]
+        self.ledger.note_verified_launch("scratch", argv)
+        record = self.ledger.observe(_FakePopen(4130, argv))
+        self.assertEqual("scratch", record["kind"])
+        self.assertEqual([{"kind": "scratch", "target": str(self.root), "returncode": None}],
+                         self.ledger.housekeeping())
+
+    def test_trampoline_membership_alone_is_not_scratch_evidence(self):
+        argv = [sys.executable, "-I", "-c", TRAMPOLINE, *self.scratch_argv()]
+        record = self.ledger.observe(_FakePopen(4131, argv))
+        self.assertEqual("other", record["kind"])
+        self.assertEqual([], self.ledger.housekeeping())
+
+    def test_direct_form_token_does_not_authorize_the_wrapped_form(self):
+        # The noted token is bound to the exact verified command; a child carrying
+        # the same inner argv under a wrapper prefix is a different command.
+        self.ledger.note_verified_launch("scratch", self.scratch_argv())
+        wrapped = [sys.executable, "-I", "-c", TRAMPOLINE, *self.scratch_argv()]
+        self.assertEqual("other", self.ledger.observe(_FakePopen(4132, wrapped))["kind"])
         self.assertEqual([], self.ledger.housekeeping())
 
     def test_receipt_housekeeping_shape_and_liveness_tracking(self):

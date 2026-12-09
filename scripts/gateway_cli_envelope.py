@@ -18,7 +18,8 @@ import traceback
 
 from gateway_docker import namespace_verified
 from gateway_process_policy import (BASELINE_ENV, PRUNE_BODY, git_probe_context_verdict,
-                                    mismatch_diagnostic, readonly_git_verdict, scratch_command_verdict,
+                                    mismatch_diagnostic, readonly_git_verdict,
+                                    scratch_command_verdict, scratch_direct_argv,
                                     shutdown_command_verified)
 from provider_origin import ProviderOrigin
 
@@ -93,7 +94,13 @@ class _ChildLedger:
         key = self._key(command)
         if slot is None or not key or slot[1] != key:
             return "other", ""
-        return slot[0], key[5] if slot[0] == "scratch" else ""
+        if slot[0] != "scratch":
+            return slot[0], ""
+        # The noted command already passed the full verdict. Its target sits at
+        # inner index 5 of the direct form; the v1.0.0 trampoline wrapper prepends
+        # exactly four tokens before that identical argv, so unwrap before slicing.
+        inner = scratch_direct_argv(key)
+        return slot[0], inner[5] if len(inner) > 5 else ""
 
     def observe(self, process):
         """Record one admitted child: start identity, verified classification, evidence line."""

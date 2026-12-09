@@ -30,7 +30,7 @@ or emulates Google OAuth tokens.
 | Topic | Status |
 |---|---|
 | Standalone | [v0.12.1](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.12.1), ACP server 1.5.2 |
-| Hermes | `>=0.21.6` CI-proven floor; stable baseline v0.23.6 |
+| Hermes | `>=0.21.6` CI-proven floor; stable baseline v1.0.0 |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
 | Catalog (checked 2026-12-08) | Listed for Linux, macOS, and Windows at 0.12.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
 | Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction. No self-update; no redistribution. |

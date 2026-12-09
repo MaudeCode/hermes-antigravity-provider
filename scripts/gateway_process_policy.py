@@ -103,6 +103,28 @@ def mismatch_diagnostic(executable: object, argv0: object, python: str, core: Pa
 PRUNE_BODY = ("import sys; sys.path[:] = sys.argv[3:]; "
               "import hermes_constants_scratch_detach as d; d.run(*sys.argv[1:3])")
 
+# Core v1.0.0 (2e0157d) hermes_constants_scratch_detach.py:_TRAMPOLINE, verbatim.
+# When the caller is not a surviving service, the launcher wraps the direct argv in
+# a fork-and-exec trampoline so the detached prune outlives the launching command:
+# ``[python, "-I", "-c", _TRAMPOLINE, *direct]``. The forked child execv()s
+# ``sys.argv[1:]`` verbatim, so the wrapper adds exactly these four tokens and the
+# inner argv is the same direct form verified below.
+TRAMPOLINE = "import os, sys\nif os.fork():\n    os._exit(0)\nos.execv(sys.argv[1], sys.argv[1:])"
+
+
+def scratch_direct_argv(argv: Sequence[str]) -> list:
+    """Strip the exact v1.0.0 hand-to-init trampoline wrapper, when present.
+
+    Only the exact four-token prefix ``[python, "-I", "-c", TRAMPOLINE]`` unwraps;
+    a tampered or partial wrapper is returned unchanged and the direct-form checks
+    refuse it. The unwrap is structural: the inner argv is then verified exactly
+    like the pre-v1.0.0 direct form.
+    """
+    argv = list(argv)
+    if len(argv) >= 4 and argv[1:4] == ["-I", "-c", TRAMPOLINE]:
+        return argv[4:]
+    return argv
+
 # Core f578714 version fingerprinting probes (issue #28 Hosted diagnosis, spy runs
 # run-spy-1794678130 / run-spy-1794677408; sources hermes_cli/version_info.py,
 # hermes_cli/boot_bootstrap.py, hermes_cli/main_web_build.py, hermes_cli/plugin_catalog.py,
@@ -629,12 +651,21 @@ def scratch_command_verdict(
 ) -> str:
     """Check original Core argv precisely, then refuse its unconfined process scan.
 
+    Both Core forms are verified: the pre-v1.0.0 direct launch and the v1.0.0
+    hand-to-init trampoline wrapper (exact ``_TRAMPOLINE`` source text, whose
+    forked child execv()s the identical direct argv). The fixture environment is
+    a positive allowlist pinning ``PYTHONDONTWRITEBYTECODE=1`` and never setting
+    a pycache prefix, so the admitted inner form keeps its exact ``-I -B``
+    spelling; any other option token is an unknown option and is refused.
     No opt-in flag can manufacture namespace proof. A future isolated-runner
     implementation needs independently exercised confinement, not another boolean.
     """
-    if not isinstance(argv, (list, tuple)) or len(argv) != 7 + len(expected_sys_path):
+    if not isinstance(argv, (list, tuple)) or not argv:
         return "scratch_argv_mismatch"
-    if executable != python or argv[0] != python:
+    inner = scratch_direct_argv(argv)
+    if len(inner) != 7 + len(expected_sys_path):
+        return "scratch_argv_mismatch"
+    if executable != python or argv[0] != python or inner[0] != python:
         return "scratch_executable_mismatch"
     try:
         # Interpreter symlinks are normal venv launchers, but the exact launcher and
@@ -643,16 +674,16 @@ def scratch_command_verdict(
             return "scratch_executable_mismatch"
     except OSError:
         return "scratch_executable_missing"
-    if list(argv[1:5]) != ["-I", "-B", "-c", PRUNE_BODY]:
+    if list(inner[1:5]) != ["-I", "-B", "-c", PRUNE_BODY]:
         return "scratch_argv_mismatch"
-    target = canonical_owned_path(argv[5], root)
+    target = canonical_owned_path(inner[5], root)
     targets = {root / "hermes" / "cache" / "scratch",
                root / "hermes" / "profiles" / "phasec" / "cache" / "scratch"}
     if target not in targets:
         return "scratch_target_escape_or_alias"
-    if list(argv[7:]) != list(expected_sys_path) or not expected_sys_path or expected_sys_path[0] != str(core):
+    if list(inner[7:]) != list(expected_sys_path) or not expected_sys_path or expected_sys_path[0] != str(core):
         return "scratch_import_path_mismatch"
-    # lineage in argv[6] includes ancestors outside this fixture. Passing through the
+    # lineage in inner[6] includes ancestors outside this fixture. Passing through the
     # original command allows process_iter over the HOST: a target-path check cannot
     # grant the stronger no-outside-process-access property.
     return "scratch_process_namespace_unverified"

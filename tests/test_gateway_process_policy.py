@@ -10,9 +10,9 @@ import tempfile
 from unittest import mock
 import unittest
 
-from scripts.gateway_process_policy import (PRUNE_BODY, canonical_owned_path,
+from scripts.gateway_process_policy import (PRUNE_BODY, TRAMPOLINE, canonical_owned_path,
                                             git_probe_context_verdict, readonly_git_verdict,
-                                            scratch_command_verdict)
+                                            scratch_command_verdict, scratch_direct_argv)
 
 # The exact object id from the issue #28 Hosted spy (run-spy-1794678130).
 SPY_SHA = "e8bef69f505554154c158aed0a27c429c11791c0"
@@ -454,6 +454,72 @@ class ScratchAdmissionTests(unittest.TestCase):
             bad = list(self.argv)
             bad[5] = str(alias)
             self.assertEqual("scratch_target_escape_or_alias", self.verdict(bad))
+
+    def trampoline_argv(self, target=None):
+        # Core v1.0.0 hand_to_init form: the launcher wraps the direct argv in
+        # [python, "-I", "-c", _TRAMPOLINE]; the forked child execv()s argv[1:]
+        # verbatim, so the inner argv is byte-identical to the direct form.
+        return [sys.executable, "-I", "-c", TRAMPOLINE,
+                *[sys.executable, "-I", "-B", "-c", PRUNE_BODY,
+                  str(target if target is not None else self.target), "-", *self.paths]]
+
+    def test_v100_trampoline_wrapper_is_unwrapped_and_verified(self):
+        self.assertEqual("scratch_process_namespace_unverified",
+                         self.verdict(self.trampoline_argv()))
+        # The unwrap is structural: the inner argv must equal the direct form,
+        # and a direct argv must never be unwrapped.
+        self.assertEqual(self.argv, scratch_direct_argv(self.trampoline_argv()))
+        self.assertEqual(self.argv, scratch_direct_argv(self.argv))
+
+    def test_tampered_trampoline_text_or_prefix_is_refused(self):
+        for tampered in (TRAMPOLINE.replace("os._exit(0)", "os._exit(1)"),
+                         TRAMPOLINE.replace("os.execv", "os.execl"),
+                         TRAMPOLINE.replace("sys.argv[1]", "sys.argv[2]"),
+                         TRAMPOLINE + "\nimport shutil"):
+            with self.subTest(tampered=tampered[-24:]):
+                bad = self.trampoline_argv()
+                bad[3] = tampered
+                self.assertEqual("scratch_argv_mismatch", self.verdict(bad))
+        for index, value in ((1, "-E"), (2, "-c ")):
+            with self.subTest(prefix_index=index):
+                bad = self.trampoline_argv()
+                bad[index] = value
+                self.assertEqual("scratch_argv_mismatch", self.verdict(bad))
+
+    def test_trampoline_executables_must_both_be_the_attested_python(self):
+        foreign = str(self.root / "python")
+        wrapped_wrapper = self.trampoline_argv()
+        wrapped_wrapper[0] = foreign
+        self.assertEqual("scratch_executable_mismatch", self.verdict(wrapped_wrapper, foreign))
+        wrapped_inner = self.trampoline_argv()
+        wrapped_inner[4] = foreign
+        self.assertEqual("scratch_executable_mismatch", self.verdict(wrapped_inner))
+
+    def test_trampoline_target_escape_and_unknown_options_refused(self):
+        if os.name != "nt":
+            alias = self.root / "escape"
+            alias.symlink_to(self.target, target_is_directory=True)
+            escaped = self.trampoline_argv()
+            escaped[9] = str(alias)  # inner index 5 is the target under the wrapper
+            self.assertEqual("scratch_target_escape_or_alias", self.verdict(escaped))
+        for index, value in ((6, "-E"), (8, "print('arbitrary')"), (11, "/outside")):
+            with self.subTest(index=index, value=value):
+                bad = self.trampoline_argv()
+                bad[index] = value
+                self.assertNotEqual("scratch_process_namespace_unverified", self.verdict(bad))
+        # A pycache_prefix option is not part of the fixture-admitted form: the
+        # harness environment is a positive allowlist that never sets one.
+        prefixed = [sys.executable, "-I", "-c", TRAMPOLINE,
+                    sys.executable, "-I", "-B", "-X", "pycache_prefix=/tmp/x",
+                    "-c", PRUNE_BODY, str(self.target), "-", *self.paths]
+        self.assertEqual("scratch_argv_mismatch", self.verdict(prefixed))
+
+    def test_trampoline_truncated_or_nested_wrapper_refused(self):
+        self.assertEqual("scratch_argv_mismatch", self.verdict(self.trampoline_argv()[:4]))
+        nested = [sys.executable, "-I", "-c", TRAMPOLINE, *self.trampoline_argv()]
+        self.assertEqual("scratch_argv_mismatch", self.verdict(nested))
+        self.assertEqual("scratch_argv_mismatch", self.verdict(self.trampoline_argv() + ["extra"]))
+        self.assertEqual("scratch_argv_mismatch", self.verdict(self.trampoline_argv()[:-1]))
 
 
 class ReadonlyGitAdmissionTests(unittest.TestCase):

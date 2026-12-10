@@ -147,7 +147,7 @@ def test_parked_tree_passes_public_hygiene_scan() -> None:
         for path in sorted(PLUGIN_DIR.rglob("*"))
         if path.is_file() and "__pycache__" not in path.relative_to(PLUGIN_DIR).parts
     ]
-    assert len(files) == 14  # 10 engine modules + usage contract + usage store + plugin config + package marker
+    assert len(files) == 15  # 10 engine modules + idle reaper + usage contract + usage store + plugin config + package marker
     for path in files:
         text = path.read_text(encoding="utf-8")
         assert audit.scan_text(text) == [], f"secret rule triggered in {path.name}"

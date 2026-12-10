@@ -15,6 +15,9 @@ read a caller-supplied raw env without the key.
 
 from __future__ import annotations
 
+import contextlib
+import sys
+
 import pytest
 
 
@@ -23,3 +26,26 @@ def _isolated_home_suite_opt_out(monkeypatch, tmp_path):
     """Opt every test out of the default isolated home unless it opts back in."""
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME", "0")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+
+
+@pytest.fixture(autouse=True)
+def _teardown_plugin_idle_pools(monkeypatch):
+    """Drain module-level warm pools and parked registries before monkeypatch unloads them.
+
+    Depends on ``monkeypatch`` so pytest runs this teardown *before* monkeypatch
+    pops dynamically loaded plugin modules from ``sys.modules``, preventing
+    background idle-reaper timers from firing into a later test in the worker.
+    """
+    _ = monkeypatch
+    yield
+    for mod in list(sys.modules.values()):
+        if mod is None:
+            continue
+        shutdown_warm = getattr(mod, "_shutdown_warm_pool", None)
+        if callable(shutdown_warm) and hasattr(mod, "_warm_pool"):
+            with contextlib.suppress(Exception):
+                shutdown_warm()
+        shutdown_all = getattr(mod, "_shutdown_all", None)
+        if callable(shutdown_all) and hasattr(mod, "_registries"):
+            with contextlib.suppress(Exception):
+                shutdown_all()

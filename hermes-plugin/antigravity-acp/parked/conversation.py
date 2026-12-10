@@ -55,6 +55,7 @@ from ._hermes_seam import (
 )
 from ._upstream import _AUTH_RE, _RATE_LIMIT_RE, get_hermes_home
 from .acp_connection import AcpConnection, AcpError, AcpProcessExit
+from .idle_reaper import IdleReaper
 from .usage_contract import (
     estimate_tokens,
     estimated_completion_usage,
@@ -279,6 +280,10 @@ class ModelUnsupported(ProviderError):
 
 class StepTimeout(ProviderError):
     """No ACP activity for a whole model step."""
+
+
+class ConversationClosed(ProviderError):
+    """Conversation was closed or idle-evicted before a turn could claim it."""
 
 
 def _normalize_schema_types(node: Any) -> Any:
@@ -1390,8 +1395,10 @@ class Conversation:
                  fence: str | None = None, max_sessions_per_conn: int | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
-                 resume_scope: str = ""):
+                 resume_scope: str = "",
+                 on_idle: Callable[[Conversation], None] | None = None):
         self.key = key
+        self._on_idle = on_idle
         self._env_source = dict(env_source) if env_source is not None else None
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
@@ -1467,6 +1474,7 @@ class Conversation:
         self.last_activity = time.monotonic()
         self.last_used = time.monotonic()
         self.closed = False
+        self._reaped_idle = False
 
     def _is_detached_or_auxiliary(self) -> bool:
         key = self.key or ""
@@ -1503,6 +1511,38 @@ class Conversation:
         if self._resume_store_path is not None and self.key:
             delete_parked_checkpoint(self._resume_store_path, self.key)
 
+    def _notify_idle_if_settled(self) -> None:
+        with self.lock:
+            settled = not self.view.live and not self.closed
+            if settled:
+                self.last_used = time.monotonic()
+            notify = settled or self.closed
+        if notify and self._on_idle is not None:
+            self._on_idle(self)
+
+    def try_begin_idle_reap(
+        self,
+        *,
+        now: float | None = None,
+        ttl: float | None = None,
+        require_conn: bool = False,
+    ) -> bool:
+        """Atomically claim this conversation for idle eviction under ``self.lock``.
+
+        Coordinates eviction with ``begin()`` so a turn cannot start on an evicted
+        instance and a live turn can never be closed by a concurrent sweep.
+        """
+        with self.lock:
+            if self.view.live or self.closed:
+                return False
+            if now is not None and ttl is not None and now - self.last_used <= ttl:
+                return False
+            if require_conn and self.conn is None:
+                return False
+            self.closed = True
+            self._reaped_idle = True
+            return True
+
     # ---- public ---------------------------------------------------------------------------------------------
 
     def run(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
@@ -1526,18 +1566,26 @@ class Conversation:
             self.step_deadline * (1 + max_failovers)
             if self.failover_deadline is None else self.failover_deadline
         )
-        while True:
-            try:
-                started = self.begin(messages, tools, model, token, thinking)
-                return started if "guest" in started else self.finish(started)
-            except (RateLimited, ModelUnsupported) as exc:
-                if (retries <= 0 or time.monotonic() > deadline
-                        or (token is not None and token.is_set())):
-                    raise
-                retries -= 1
-                reason = "model-unsupported" if isinstance(exc, ModelUnsupported) else "rate-limited"
-                logger.warning("acp-mcp: %s on the bound mux lane; failing over to a "
-                               "fresh mux (%d failover(s) left)", reason, retries)
+        is_guest = False
+        try:
+            while True:
+                try:
+                    started = self.begin(messages, tools, model, token, thinking)
+                    if "guest" in started:
+                        is_guest = True
+                        return started
+                    return self.finish(started)
+                except (RateLimited, ModelUnsupported) as exc:
+                    if (retries <= 0 or time.monotonic() > deadline
+                            or (token is not None and token.is_set())):
+                        raise
+                    retries -= 1
+                    reason = "model-unsupported" if isinstance(exc, ModelUnsupported) else "rate-limited"
+                    logger.warning("acp-mcp: %s on the bound mux lane; failing over to a "
+                                   "fresh mux (%d failover(s) left)", reason, retries)
+        finally:
+            if not is_guest:
+                self._notify_idle_if_settled()
 
     def begin(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
               token: threading.Event | None = None, thinking: str | None = None,
@@ -1575,6 +1623,8 @@ class Conversation:
         invalidate_ckpt = False
         pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         with self.lock:
+            if self.closed:
+                raise ConversationClosed("Antigravity conversation closed")
             decision = classify(messages, self.view, tools)
             why = ""
             if (
@@ -2065,6 +2115,8 @@ class Conversation:
                 self._clear_disk_checkpoint_unlocked()
             if owns_cwd and cwd is not None:
                 shutil.rmtree(cwd, ignore_errors=True)
+            if had_owner and self._on_idle is not None:
+                self._on_idle(self)
 
     def close(self) -> None:
         with self.lock:
@@ -2390,14 +2442,18 @@ class Conversation:
     def _on_deadline(self, gen: int, call: ParkedCall) -> None:  # before agy sees the isError (M4 order)
         retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         clear_ckpt = False
+        retired = False
         with self.lock:
             if gen == self.gen:
+                retired = True
                 clear_ckpt = self._ckpt_persisted
                 self._ckpt_persisted = False
                 retired_usage = self._retire("deadline")
         self._flush_usage(retired_usage)
         if clear_ckpt:
             self._clear_disk_checkpoint_unlocked()
+        if retired:
+            self._notify_idle_if_settled()
 
     # ---- waiting ---------------------------------------------------------------------------------------------
 
@@ -2725,9 +2781,9 @@ class Registry:
     Every conversation keeps one warm agy child between turns. Without a process-wide bound, every distinct
     Hermes conversation (each cron run, each delegated child, each chat) parked its own child for the whole
     idle TTL, and a busy gateway accumulated them until the cgroup OOM-killed it. Idle conversations are
-    therefore reaped after the TTL and, beyond ``max_idle_warm`` children, least-recently-used first. A
-    conversation in the middle of a turn (``live``: a step running or tool calls handed to Hermes) is never
-    reaped. Reaping happens on the next ``get()``, so it bounds accumulation, not simultaneous activity.
+    therefore reaped after the TTL (both proactively on a background daemon timer and on ``get()``) and,
+    beyond ``max_idle_warm`` children, least-recently-used first. A conversation in the middle of a turn
+    (``live``: a step running or tool calls handed to Hermes) is never reaped.
     """
 
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
@@ -2744,6 +2800,7 @@ class Registry:
         self._resume_scope = str(resume_scope or "").strip()
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
+        self._reaper = IdleReaper(self._reap_from_timer, name="acp-parked-reaper")
 
     def _limits(self) -> tuple[float, int]:
         ttl = self._idle_ttl if self._idle_ttl is not None else _plugin_config.resolve_float(
@@ -2752,22 +2809,119 @@ class Registry:
             "max_idle_warm", MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0, source_env=self._env_source)
         return ttl, max(0, cap)
 
+    def _collect_reapable_locked(
+        self,
+        now: float,
+        ttl: float,
+        cap: int,
+        *,
+        exclude_key: str | None = None,
+        enforce_cap: bool = True,
+    ) -> list[Conversation]:
+        reaped: list[Conversation] = []
+        for k, c in list(self._conversations.items()):
+            if k == exclude_key:
+                continue
+            if c.try_begin_idle_reap(now=now, ttl=ttl):
+                reaped.append(self._conversations.pop(k))
+        if enforce_cap:
+            warm_idle = sorted(
+                (
+                    (c.last_used, k)
+                    for k, c in self._conversations.items()
+                    if k != exclude_key and not c.live and not c.closed and c.conn is not None
+                ),
+            )
+            # At most ``cap`` idle warm children besides the excluded conversation (if any).
+            excess = max(0, len(warm_idle) - cap)
+            for _, k in warm_idle:
+                if excess <= 0:
+                    break
+                c = self._conversations.get(k)
+                if c is not None and c.try_begin_idle_reap(require_conn=True):
+                    reaped.append(self._conversations.pop(k))
+                    excess -= 1
+        return reaped
+
+    def _next_reap_deadline_locked(
+        self,
+        ttl: float,
+        *,
+        exclude_key: str | None = None,
+    ) -> float | None:
+        earliest: float | None = None
+        for k, c in self._conversations.items():
+            if k == exclude_key or c.live or c.closed:
+                continue
+            deadline = c.last_used + ttl
+            if earliest is None or deadline < earliest:
+                earliest = deadline
+        return earliest
+
+    def _sync_reaper_locked(self, next_deadline: float | None) -> None:
+        if next_deadline is None:
+            self._reaper.cancel()
+        else:
+            self._reaper.arm_at(next_deadline)
+
+    def _close_reaped(self, reaped: list[Conversation], ttl: float, cap: int) -> None:
+        if not reaped:
+            return
+        logger.info(
+            "acp-mcp: reaping %d idle warm conversation(s) (ttl=%.0fs, max_idle_warm=%d)",
+            len(reaped),
+            ttl,
+            cap,
+        )
+        for c in reaped:
+            c.close()
+
+    def reap_idle(
+        self,
+        exclude_key: str | None = None,
+        *,
+        enforce_cap: bool = True,
+        sync_reaper: bool = True,
+    ) -> float | None:
+        """Reap TTL-expired (and optionally cap-excess) idle conversations.
+
+        Shared chokepoint for ``get()``, ``note_idle()``, and the background
+        reaper.  Returns the earliest remaining idle TTL deadline (monotonic)
+        or ``None`` when no idle conversations remain.
+        """
+        now = time.monotonic()
+        ttl, cap = self._limits()
+        with self._lock:
+            reaped = self._collect_reapable_locked(
+                now, ttl, cap, exclude_key=exclude_key, enforce_cap=enforce_cap
+            )
+            next_deadline = self._next_reap_deadline_locked(ttl, exclude_key=exclude_key)
+            if sync_reaper:
+                self._sync_reaper_locked(next_deadline)
+        self._close_reaped(reaped, ttl, cap)
+        return next_deadline
+
+    def _reap_from_timer(self) -> float | None:
+        _, cap = self._limits()
+        return self.reap_idle(enforce_cap=(cap == 0), sync_reaper=False)
+
+    def note_idle(self, conv: Conversation) -> None:
+        """Notify the registry that a tracked conversation settled back to idle or closed."""
+        with self._lock:
+            if self._conversations.get(conv.key) is not conv:
+                return
+        _, cap = self._limits()
+        self.reap_idle(enforce_cap=(cap == 0))
+
     def get(self, key: str) -> Conversation:
         if not key:
             return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
-            idle = [k for k, c in self._conversations.items()
-                    if k != key and not c.live and not c.closed and now - c.last_used > ttl]
-            reaped = [self._conversations.pop(k) for k in idle]
-            warm_idle = sorted(
-                ((c.last_used, k) for k, c in self._conversations.items()
-                 if k != key and not c.live and not c.closed and c.conn is not None),
+            reaped = self._collect_reapable_locked(
+                now, ttl, cap, exclude_key=key, enforce_cap=True
             )
-            # At most ``cap`` idle warm children besides the conversation being served now.
-            for _, k in warm_idle[:max(0, len(warm_idle) - cap)]:
-                reaped.append(self._conversations.pop(k))
             conv = self._conversations.get(key)
             if conv is not None and conv.closed:
                 # A cancelled conversation is terminal: its warm child is already
@@ -2776,21 +2930,27 @@ class Registry:
                 conv = Conversation(key, self._spawn, fence=conv.fence,
                                   max_failovers=self._max_failovers, env_source=self._env_source,
                                   resume_store_path=self._resume_store_path,
-                                  resume_scope=self._resume_scope)
+                                  resume_scope=self._resume_scope,
+                                  on_idle=self.note_idle)
                 self._conversations[key] = conv
             elif conv is None:
                 conv = self._conversations[key] = Conversation(key, self._spawn,
                                                             max_failovers=self._max_failovers,
                                                             env_source=self._env_source,
                                                             resume_store_path=self._resume_store_path,
-                                                            resume_scope=self._resume_scope)
-            elif self._env_source is not None:
-                conv._env_source = dict(self._env_source)
-        if reaped:
-            logger.info("acp-mcp: reaping %d idle warm conversation(s) (ttl=%.0fs, max_idle_warm=%d)",
-                        len(reaped), ttl, cap)
-        for c in reaped:
-            c.close()
+                                                            resume_scope=self._resume_scope,
+                                                            on_idle=self.note_idle)
+            else:
+                if self._env_source is not None:
+                    conv._env_source = dict(self._env_source)
+                with conv.lock:
+                    if not conv.view.live:
+                        conv.last_used = now
+            next_deadline = self._next_reap_deadline_locked(
+                ttl, exclude_key=key if (conv.conn is None or ttl <= 0.0) else None
+            )
+            self._sync_reaper_locked(next_deadline)
+        self._close_reaped(reaped, ttl, cap)
         return conv
 
     def guest(self) -> Conversation:
@@ -2798,6 +2958,7 @@ class Registry:
 
     def close_all(self) -> None:
         with self._lock:
+            self._reaper.cancel()
             convs, self._conversations = list(self._conversations.values()), {}
         for conv in convs:
             conv.close()

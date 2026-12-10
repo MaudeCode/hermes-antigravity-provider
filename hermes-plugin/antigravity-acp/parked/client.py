@@ -26,6 +26,7 @@ from ._upstream import (
 from .acp_connection import AcpConnection
 from .conversation import (
     Conversation,
+    ConversationClosed,
     Registry,
     default_max_failovers,
 )
@@ -298,26 +299,32 @@ class AntigravityAcpMcpClient:
             source_env=raw_env,
         )
         key = _conversation_affinity(messages, os.getcwd())
-        conv = registry.get(key)
-        token = threading.Event()  # request-scoped cancel token
         thinking = thinking_level(reasoning_effort, raw_env)
-        with self._inflight_lock:
-            self._inflight = (conv, token)
-        try:
-            result = conv.run(messages, tools, model, token, thinking)
-            if result.get("guest"):
-                guest = registry.guest()
-                with self._inflight_lock:
-                    self._inflight = (guest, token)
-                try:
-                    result = guest.run(messages, tools, model, token, thinking)
-                finally:
-                    guest.close()
-        finally:
+        for attempt in range(2):
+            conv = registry.get(key)
+            token = threading.Event()  # request-scoped cancel token
             with self._inflight_lock:
-                self._inflight = None
-            if conv.stateless:
-                conv.close()
+                self._inflight = (conv, token)
+            try:
+                result = conv.run(messages, tools, model, token, thinking)
+                if result.get("guest"):
+                    guest = registry.guest()
+                    with self._inflight_lock:
+                        self._inflight = (guest, token)
+                    try:
+                        result = guest.run(messages, tools, model, token, thinking)
+                    finally:
+                        guest.close()
+                break
+            except ConversationClosed:
+                if attempt == 0 and getattr(conv, "_reaped_idle", False) and not token.is_set():
+                    continue
+                raise
+            finally:
+                with self._inflight_lock:
+                    self._inflight = None
+                if conv.stateless:
+                    conv.close()
         completion = _completion(result, model or "antigravity-acp-mcp")
         return completion_to_stream_chunks(completion) if stream else completion
 

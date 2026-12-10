@@ -589,12 +589,16 @@ def test_fake_acp_initialize_session_survives_filtered_child_env(monkeypatch, tm
         rate_limit_retries=0,
     )
 
-    reply = client.chat.completions.create(
-        model="antigravity-acp",
-        messages=[{"role": "user", "content": "ping"}],
-        timeout=30,
-    )
-    assert reply.choices[0].message.content == "acp-child-alive"
+    try:
+        reply = client.chat.completions.create(
+            model="antigravity-acp",
+            messages=[{"role": "user", "content": "ping"}],
+            timeout=30,
+        )
+        assert reply.choices[0].message.content == "acp-child-alive"
+    finally:
+        client.close()
+        client_module._shutdown_warm_pool()
 
     child_env = json.loads(dump_path.read_text(encoding="utf-8"))
     child_keys = set(child_env)
@@ -959,6 +963,7 @@ def test_replay_client_spawn_propagates_acp_mux_model_and_isolates_warm_pool(
             )
     finally:
         client.close()
+        module._shutdown_warm_pool()
 
     rows = [json.loads(line) for line in seen_env_path.read_text(encoding="utf-8").splitlines()]
     assert rows == [
@@ -1016,3 +1021,4 @@ def test_replay_client_fails_over_on_model_unsupported_error(monkeypatch, tmp_pa
         assert int(counter.read_text()) == 2
     finally:
         client.close()
+        module._shutdown_warm_pool()

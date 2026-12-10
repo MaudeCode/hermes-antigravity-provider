@@ -26,6 +26,7 @@ from typing import Any
 
 from .. import cgroup_containment
 from ..parked import plugin_config as _plugin_config
+from ..parked.idle_reaper import IdleReaper
 from ..process_teardown import (
     proc_dead_unreaped,
     terminate_contained_tree,
@@ -120,6 +121,7 @@ def _terminate_parked(proc: subprocess.Popen[str]) -> None:
 
 def _shutdown_warm_pool() -> None:
     with _warm_pool_lock:
+        _warm_pool_reaper.cancel()
         pools = list(_warm_pool.values())
         _warm_pool.clear()
     for entries in pools:
@@ -127,23 +129,54 @@ def _shutdown_warm_pool() -> None:
             _terminate_parked(entry["proc"])
 
 
+def _entry_idle_ttl(
+    parked: dict[str, Any], override_ttl: float | None, fallback_ttl: float
+) -> float:
+    stored = parked.get("idle_ttl")
+    if stored is None:
+        return fallback_ttl if override_ttl is None else override_ttl
+    stored_ttl = max(0.0, float(stored))
+    if override_ttl is None:
+        return stored_ttl
+    return min(stored_ttl, override_ttl)
+
+
+def _earliest_warm_deadline_locked() -> float | None:
+    fallback_ttl: float | None = None
+    earliest: float | None = None
+    for entries in _warm_pool.values():
+        for parked in entries:
+            stored = parked.get("idle_ttl")
+            if stored is not None:
+                entry_ttl = max(0.0, float(stored))
+            else:
+                if fallback_ttl is None:
+                    fallback_ttl = _effective_warm_idle_ttl()
+                entry_ttl = fallback_ttl
+            deadline = parked["idle_since"] + entry_ttl
+            if earliest is None or deadline < earliest:
+                earliest = deadline
+    return earliest
+
+
 def _sweep_warm_pool_locked(
     now: float,
     victims: list[dict[str, Any]],
     *,
     idle_ttl: float | None = None,
+    is_dead: Callable[[subprocess.Popen[str]], bool] = proc_dead_unreaped,
 ) -> None:
     """Evict dead and TTL-expired entries across all pool keys and remove empty buckets."""
-    effective_ttl = _effective_warm_idle_ttl() if idle_ttl is None else idle_ttl
+    override_ttl = None if idle_ttl is None else max(0.0, float(idle_ttl))
+    fallback_ttl = _effective_warm_idle_ttl() if override_ttl is None else override_ttl
     for pool_key, entries in list(_warm_pool.items()):
         kept: list[dict[str, Any]] = []
         for parked in entries:
             # Non-reaping liveness (issue #25): a dead leader must reach
             # terminate_process_tree UNREAPED so its owned group can
             # still be captured and swept.
-            if proc_dead_unreaped(parked["proc"]) or (
-                now - parked["idle_since"] > effective_ttl
-            ):
+            entry_ttl = _entry_idle_ttl(parked, override_ttl, fallback_ttl)
+            if is_dead(parked["proc"]) or (now - parked["idle_since"] > entry_ttl):
                 victims.append(parked)
             else:
                 kept.append(parked)
@@ -151,6 +184,21 @@ def _sweep_warm_pool_locked(
             _warm_pool[pool_key] = kept
         else:
             _warm_pool.pop(pool_key, None)
+
+
+def _reap_warm_pool() -> float | None:
+    """Background reaper sweep: evict dead/expired entries and terminate outside the lock."""
+    now = time.monotonic()
+    victims: list[dict[str, Any]] = []
+    with _warm_pool_lock:
+        _sweep_warm_pool_locked(now, victims)
+        next_deadline = _earliest_warm_deadline_locked()
+    for victim in victims:
+        _terminate_parked(victim["proc"])
+    return next_deadline
+
+
+_warm_pool_reaper = IdleReaper(_reap_warm_pool, name="acp-warm-pool-reaper")
 
 
 def _drain_parked_inbox(inbox: queue.Queue) -> None:
@@ -177,22 +225,19 @@ def warm_acquire(
     on_chosen: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any] | None:
     """Pop a live parked process with this launch identity, if any."""
-    effective_ttl = _effective_warm_idle_ttl() if idle_ttl is None else idle_ttl
+    effective_ttl = (
+        _effective_warm_idle_ttl() if idle_ttl is None else max(0.0, float(idle_ttl))
+    )
     now = time.monotonic()
     chosen: dict[str, Any] | None = None
     victims: list[dict[str, Any]] = []
     current_pin: str | None = None
     with _warm_pool_lock:
+        _sweep_warm_pool_locked(
+            now, victims, idle_ttl=effective_ttl, is_dead=is_dead
+        )
         kept: list[dict[str, Any]] = []
         for entry in _warm_pool.get(key, []):
-            # Non-reaping liveness (issue #25): a dead leader must reach
-            # terminate_process_tree UNREAPED so its owned group can
-            # still be captured and swept.
-            dead = is_dead(entry["proc"])
-            expired = now - entry["idle_since"] > effective_ttl
-            if dead or expired:
-                victims.append(entry)
-                continue
             if chosen is None:
                 if current_pin is None:
                     current_pin = read_par_pin() or ""
@@ -204,6 +249,11 @@ def warm_acquire(
             _warm_pool[key] = kept
         else:
             _warm_pool.pop(key, None)
+        next_deadline = _earliest_warm_deadline_locked()
+        if next_deadline is None:
+            _warm_pool_reaper.cancel()
+        else:
+            _warm_pool_reaper.arm_at(next_deadline)
     for victim in victims:
         _terminate_parked(victim["proc"])
     if chosen is None:
@@ -235,7 +285,11 @@ def warm_park(
             _terminate_parked(entry["proc"])
         return
     now = time.monotonic()
+    effective_ttl = (
+        _effective_warm_idle_ttl() if idle_ttl is None else max(0.0, float(idle_ttl))
+    )
     entry["idle_since"] = now
+    entry["idle_ttl"] = effective_ttl
     if on_before_park is not None:
         on_before_park(entry["proc"])
     victims: list[dict[str, Any]] = []
@@ -246,7 +300,7 @@ def warm_park(
         _effective_warm_max_total() if max_total is None else max_total
     )
     with _warm_pool_lock:
-        _sweep_warm_pool_locked(now, victims, idle_ttl=idle_ttl)
+        _sweep_warm_pool_locked(now, victims, idle_ttl=effective_ttl)
         bucket = _warm_pool.setdefault(entry["key"], [])
         bucket.append(entry)
         while len(bucket) > effective_max_per_key:
@@ -274,5 +328,10 @@ def warm_park(
         if _warm_pool and not _warm_pool_atexit_armed:
             atexit.register(_shutdown_warm_pool)
             _warm_pool_atexit_armed = True
+        next_deadline = _earliest_warm_deadline_locked()
+        if next_deadline is None:
+            _warm_pool_reaper.cancel()
+        else:
+            _warm_pool_reaper.arm_at(next_deadline)
     for victim in victims:
         _terminate_parked(victim["proc"])

@@ -1,0 +1,16 @@
+{
+  "suites": {
+    "plugin": {
+      "prePush": [
+        "pnpm exec maudecode-ci rules --config .github/test-rules.json",
+        "python3 scripts/audit_public_tree.py"
+      ]
+    }
+  },
+  "rules": [
+    { "paths": ["**/*.md", "docs/**"], "suites": [] },
+    { "paths": [".github/workflows/release.yml", ".github/workflows/release-freeze.yml"], "suites": [] },
+    { "paths": ["hermes-plugin/**", "antigravity_acp/**", "scripts/**", "tests/**"], "suites": ["plugin"] },
+    { "paths": [".github/workflows/ci.yml", ".github/workflows/check-plugin.yml", ".github/ci-suites.json", ".github/test-rules.json", ".github/test-rules-baseline.json", ".github/test-durations.json", "package.json", "pnpm-lock.yaml"], "suites": "*" }
+  ]
+}

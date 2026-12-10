@@ -1,8 +1,10 @@
-# hermes-antigravity-acp
+# hermes-antigravity-provider
 
-[![Release](https://img.shields.io/github/v/release/rhgo1749/hermes-antigravity-acp)](https://github.com/rhgo1749/hermes-antigravity-acp/releases/latest)
-[![CI](https://github.com/rhgo1749/hermes-antigravity-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/rhgo1749/hermes-antigravity-acp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/MaudeCode/hermes-antigravity-provider)](https://github.com/MaudeCode/hermes-antigravity-provider/releases/latest)
+[![CI](https://github.com/MaudeCode/hermes-antigravity-provider/actions/workflows/ci.yml/badge.svg)](https://github.com/MaudeCode/hermes-antigravity-provider/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Standalone MaudeCode derivative of `rhgo1749/hermes-antigravity-acp` (MIT licensed; see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md)).
 
 Use Google's **official Antigravity ACP server** as a model provider for
 [Hermes Agent](https://github.com/NousResearch/hermes-agent), through standard
@@ -29,10 +31,10 @@ or emulates Google OAuth tokens.
 
 | Topic | Status |
 |---|---|
-| Standalone | [v0.12.3](https://github.com/rhgo1749/hermes-antigravity-acp/releases/tag/v0.12.3), ACP server 1.5.2 |
+| Standalone | [v0.12.3](https://github.com/MaudeCode/hermes-antigravity-provider/releases), ACP server 1.5.2 |
 | Hermes | `>=0.21.6` CI-proven floor; stable baseline v1.0.0 |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
-| Catalog (checked 2026-12-08) | Listed for Linux, macOS, and Windows at 0.12.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml) for the current pin |
+| Catalog (checked 2026-12-08) | Listed for Linux, macOS, and Windows at 0.12.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/hermes-antigravity-provider.yaml) for the current pin |
 | Download | Explicit install only, HTTPS from `dl.google.com`, publisher SHA-256 verified before extraction. No self-update; no redistribution. |
 | Live validation | Credential-free CI does not validate authentication or real inference. An earlier supervised canary returned a response; no published end-to-end authentication or inference result for this release. |
 | Usage | Both engines return only an adapter-local estimate in `completion.usage` (never server-reported figures); `/quota` is unavailable. |
@@ -45,8 +47,8 @@ No Docker, sudo, account mux, or Hermes fork is needed.
 On Linux or macOS:
 
 ```bash
-git clone --branch v0.12.3 https://github.com/rhgo1749/hermes-antigravity-acp.git
-cd hermes-antigravity-acp
+git clone https://github.com/MaudeCode/hermes-antigravity-provider.git
+cd hermes-antigravity-provider
 python3 scripts/install_acp.py install
 python3 scripts/install_acp.py status
 python3 scripts/install_acp.py verify
@@ -90,8 +92,8 @@ a provider refusal does not roll back a completed server install.
 
 **Catalog path (Linux, macOS, Windows) — provider and server are separate.**
 
-1. Run `hermes plugins install antigravity-acp-provider`. This step installs no Google binary.
-2. Read the [official catalog entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/antigravity-acp-provider.yaml)
+1. Run `hermes plugins install hermes-antigravity-provider`. This step installs no Google binary.
+2. Read the [official catalog entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/hermes-antigravity-provider.yaml)
    and check out this repository at that entry's exact `sha` (not `main`).
    Run `python3 scripts/install_official.py` from that checkout.
 
@@ -166,7 +168,7 @@ Availability depends on the account, engine, and server. See
 
 Operational defaults declared in [`plugin.yaml`](hermes-plugin/antigravity-acp/plugin.yaml)
 (`config_schema`) can be configured under `Settings > Plugins` in Hermes or via
-`hermes plugins config antigravity-acp-provider`, which write to
+`hermes plugins config hermes-antigravity-provider`, which write to
 `plugins.entries.<id>.settings` in `${HERMES_HOME}/config.yaml`.
 
 Resolution precedence (strict):

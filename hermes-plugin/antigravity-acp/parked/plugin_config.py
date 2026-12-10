@@ -38,6 +38,7 @@ except ImportError:  # pragma: no cover - exercised explicitly in minimal CI ven
     yaml = None  # type: ignore[assignment]
 
 CANONICAL_PLUGIN_IDS: tuple[str, ...] = (
+    "hermes-antigravity-provider",
     "antigravity-acp-provider",
     "model-providers/antigravity-acp",
     "antigravity-acp",

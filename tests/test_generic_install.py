@@ -254,7 +254,7 @@ def _tree_snapshot(root):
 def _seed_outdated_provider_tree(plugin, deployer) -> None:
     plugin.mkdir(parents=True)
     (plugin / "plugin.yaml").write_text(
-        "name: antigravity-acp-provider\nkind: model-provider\nversion: 0.4.0\n",
+        "name: hermes-antigravity-provider\nkind: model-provider\nversion: 0.4.0\n",
         encoding="utf-8",
     )
     for name in deployer.REQUIRED:

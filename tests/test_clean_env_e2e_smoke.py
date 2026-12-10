@@ -526,17 +526,17 @@ def test_catalog_provider_path_a_composes_with_official_server_path_b(
         (env.provider_dir / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PLUGIN_SOURCE / name, env.provider_dir / name)
     (env.provider_dir / deployer.CATALOG_SIDECAR).write_text(
-        json.dumps({"name": "antigravity-acp-provider", "pin": "0" * 40}) + "\n",
+        json.dumps({"name": "hermes-antigravity-provider", "pin": "0" * 40}) + "\n",
         encoding="utf-8",
     )
     metadata = env.home / "plugins" / deployer.INSTALL_METADATA_FILE
     metadata.parent.mkdir(parents=True, exist_ok=True)
     metadata.write_text(
         json.dumps({
-            "antigravity-acp-provider": {
-                "source": "https://github.com/rhgo1749/hermes-antigravity-acp"
+            "hermes-antigravity-provider": {
+                "source": "https://github.com/MaudeCode/hermes-antigravity-provider"
                 "/tree/0000000000000000000000000000000000000000/hermes-plugin/antigravity-acp",
-                "catalog": {"name": "antigravity-acp-provider", "pin": "0" * 40},
+                "catalog": {"name": "hermes-antigravity-provider", "pin": "0" * 40},
             }
         }) + "\n",
         encoding="utf-8",

@@ -33,7 +33,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 
-CATALOG_REPO_URL = "https://github.com/rhgo1749/hermes-antigravity-acp"
+CATALOG_REPO_URL = "https://github.com/MaudeCode/hermes-antigravity-provider"
 CATALOG_SHA = "0" * 40
 
 
@@ -245,7 +245,7 @@ def test_provider_projection_refuses_catalog_managed_provider_before_writes(tmp_
     with pytest.raises(ValueError, match="catalog-managed provider") as caught:
         deploy.install(deploy.SOURCE, home, apply=True)
 
-    assert "hermes plugins remove antigravity-acp-provider" in str(caught.value)
+    assert "hermes plugins remove hermes-antigravity-provider" in str(caught.value)
     assert "no files were touched" in str(caught.value)
     assert _snapshot(home) == before
     assert not (home / "plugin-backups").exists()
@@ -305,7 +305,7 @@ def test_malformed_provenance_marker_fails_closed(tmp_path):
     target = _provider_target(home)
     target.mkdir(parents=True)
     for name in deploy.REQUIRED:
-        body = "name: antigravity-acp-provider\n" if name == "plugin.yaml" else ""
+        body = "name: hermes-antigravity-provider\n" if name == "plugin.yaml" else ""
         (target / name).parent.mkdir(parents=True, exist_ok=True)
         (target / name).write_bytes(f"{body}# pre-existing provider {name}\n".encode())
     (target / deploy.INSTALL_PROVENANCE_FILE).write_text("not json {{{", encoding="utf-8")
@@ -338,7 +338,7 @@ def test_installer_managed_provider_refuses_standalone_adoption(tmp_path):
     with pytest.raises(ValueError, match="hermes plugins install") as caught:
         deploy.install(deploy.SOURCE, home, apply=True)
 
-    assert "hermes plugins update/remove antigravity-acp-provider" in str(caught.value)
+    assert "hermes plugins update/remove hermes-antigravity-provider" in str(caught.value)
     assert _snapshot(home) == before
 
 
@@ -519,7 +519,7 @@ def test_legacy_pre_marker_install_with_installer_artifacts_remains_updatable(tm
     target = _provider_target(home)
     target.mkdir(parents=True)
     (target / "plugin.yaml").write_text(
-        "name: antigravity-acp-provider\nkind: model-provider\nversion: 0.4.0\n",
+        "name: hermes-antigravity-provider\nkind: model-provider\nversion: 0.4.0\n",
         encoding="utf-8",
     )
     for name in deploy.REQUIRED:
@@ -548,7 +548,7 @@ def test_pre_marker_install_bytes_not_matching_any_verified_release_refused(tmp_
     target = _provider_target(home)
     target.mkdir(parents=True)
     (target / "plugin.yaml").write_text(
-        "name: antigravity-acp-provider\nkind: model-provider\nversion: 0.4.0\n",
+        "name: hermes-antigravity-provider\nkind: model-provider\nversion: 0.4.0\n",
         encoding="utf-8",
     )
     for name in deploy.REQUIRED:
@@ -569,7 +569,7 @@ def _catalog_shaped_tree(home: Path) -> Path:
     target = _provider_target(home)
     target.mkdir(parents=True)
     (target / "plugin.yaml").write_bytes(
-        b"name: antigravity-acp-provider\nkind: model-provider\nversion: 0.4.1\n"
+        b"name: hermes-antigravity-provider\nkind: model-provider\nversion: 0.4.1\n"
     )
     for name in deploy.REQUIRED:
         if name != "plugin.yaml":
@@ -636,12 +636,12 @@ def test_pre_marker_tree_matching_a_verified_release_lineage_stays_updatable(
     target = _provider_target(home)
     target.mkdir(parents=True)
     (target / "plugin.yaml").write_bytes(
-        b"name: antigravity-acp-provider\nkind: model-provider\nversion: 0.4.0\n"
+        b"name: hermes-antigravity-provider\nkind: model-provider\nversion: 0.4.0\n"
     )
     lineage: dict[str, str] = {}
     for name in deploy.REQUIRED:
         body = (
-            b"name: antigravity-acp-provider\nkind: model-provider\nversion: 0.4.0\n"
+            b"name: hermes-antigravity-provider\nkind: model-provider\nversion: 0.4.0\n"
             if name == "plugin.yaml"
             else b"# verified prior release body " + name.encode() + b"\n"
         )

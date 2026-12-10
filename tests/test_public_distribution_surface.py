@@ -175,7 +175,7 @@ def _seed_standalone_target(home: Path) -> Path:
         (target / name).parent.mkdir(parents=True, exist_ok=True)
         if name == "plugin.yaml":
             (target / name).write_text(
-                "name: antigravity-acp-provider\nkind: model-provider\nversion: 0.4.0\n",
+                "name: hermes-antigravity-provider\nkind: model-provider\nversion: 0.4.0\n",
                 encoding="utf-8",
             )
         else:
@@ -381,7 +381,7 @@ def test_public_tree_audit_flags_extra_provider_files_and_personal_tokens(tmp_pa
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
     provider = tmp_path / "hermes-plugin" / "antigravity-acp"
     provider.mkdir(parents=True)
-    (provider / "plugin.yaml").write_text("name: antigravity-acp-provider\n", encoding="utf-8")
+    (provider / "plugin.yaml").write_text("name: hermes-antigravity-provider\n", encoding="utf-8")
     (provider / "private_overlay.py").write_text("# smuggled overlay\n", encoding="utf-8")
     # A canonical provider path is not exempt — the
     # provider tree is token-scanned like the public closure.
@@ -602,27 +602,27 @@ def test_public_plugin_declares_no_command_or_quota_surface() -> None:
     ("mutated_manifest", "expected_fragment"),
     [
         (
-            "name: antigravity-acp-provider\nprovides_tools:\n  - name: quota\n"
+            "name: hermes-antigravity-provider\nprovides_tools:\n  - name: quota\n"
             "    command: /quota\n",
             "provides_tools: block-list entry",
         ),
         (
-            "name: antigravity-acp-provider\nprovides_tools: [quota-tool]\n",
+            "name: hermes-antigravity-provider\nprovides_tools: [quota-tool]\n",
             "provides_tools: non-empty inline list",
         ),
         (
-            "name: antigravity-acp-provider\nprovides_middleware: []\ncommands:\n  - /quota\n",
+            "name: hermes-antigravity-provider\nprovides_middleware: []\ncommands:\n  - /quota\n",
             "commands/skills surface declared",
         ),
         (
-            "name: antigravity-acp-provider\nskills:\n  - /quota\n",
+            "name: hermes-antigravity-provider\nskills:\n  - /quota\n",
             "skills",
         ),
         (
-            "name: antigravity-acp-provider\nrequires_env: [GOOGLE_API_KEY]\n",
+            "name: hermes-antigravity-provider\nrequires_env: [GOOGLE_API_KEY]\n",
             "requires_env: non-empty inline list",
         ),
-        ("name: antigravity-acp-provider\n", "missing declaration"),
+        ("name: hermes-antigravity-provider\n", "missing declaration"),
     ],
 )
 def test_planted_quota_or_env_surface_declaration_fails_closed(

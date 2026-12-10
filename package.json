@@ -1,0 +1,8 @@
+{
+  "name": "hermes-antigravity-provider",
+  "private": true,
+  "packageManager": "pnpm@12.16.1",
+  "devDependencies": {
+    "@maudecode/ci": "github:MaudeCode/.github#94f95784980893e3fd9f1080b7ca96f1fef1f5ac"
+  }
+}

@@ -109,7 +109,7 @@ def test_standalone_and_catalog_install_routes_are_distinct() -> None:
     assert "hermes plugins install" not in quick, "the Quick Start is the standalone route"
     install_paths = _section(readme, "## Installation paths")
     catalog = install_paths.split("**Catalog path (Linux, macOS, Windows)", 1)[1]
-    assert catalog.index("hermes plugins install antigravity-acp-provider") < catalog.index(
+    assert catalog.index("hermes plugins install hermes-antigravity-provider") < catalog.index(
         "python3 scripts/install_official.py"
     )
     assert "This step installs no Google binary" in catalog
@@ -124,7 +124,7 @@ def test_readme_status_table_states_floor_os_catalog_and_quota() -> None:
     assert "Ubuntu 24.04 x86_64" in status
     assert "native hosted-CI lifecycle evidence" in status
     assert "Listed for Linux" in status
-    assert "plugin-catalog/antigravity-acp-provider.yaml" in status
+    assert "plugin-catalog/hermes-antigravity-provider.yaml" in status
     assert "Credential-free CI does not validate authentication or real inference" in status
     assert "no published end-to-end authentication or inference result" in status
     assert '"/quota"' in status or "`/quota`" in status

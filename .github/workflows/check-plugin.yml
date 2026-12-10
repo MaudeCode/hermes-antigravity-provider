@@ -1,0 +1,47 @@
+name: Check plugin
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: Commit to check
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version-file: .python-version
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Python test tools
+        run: python -m pip install --disable-pip-version-check pytest==9.1.1 pytest-asyncio==1.4.0 ruff==0.15.10
+      - name: Lint Python sources
+        run: ruff check scripts hermes-plugin tests
+      - name: Audit repository hygiene
+        run: python scripts/audit_public_tree.py
+      - name: Check test-audit rules
+        run: pnpm exec maudecode-ci rules --config .github/test-rules.json
+      - name: Run credential-free regressions
+        run: >-
+          python -m pytest -q tests
+          --ignore=tests/test_upstream_hermes_runtime_contracts.py
+          --junitxml="$RUNNER_TEMP/tests.xml"
+      - name: Check test duration budgets
+        run: pnpm exec maudecode-ci test-durations --config .github/test-durations.json "$RUNNER_TEMP/tests.xml"

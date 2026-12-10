@@ -87,7 +87,7 @@ def _load_isolated_plugin(package_name: str, plugin_dir: Path) -> types.ModuleTy
 
 def test_manifest_is_flat_valid_and_provider_only() -> None:
     entries = _flat_manifest(MANIFEST)
-    assert entries["name"] == "antigravity-acp-provider"
+    assert entries["name"] == "hermes-antigravity-provider"
     assert entries["kind"] == "model-provider"
     assert re.fullmatch(r"\d+\.\d+\.\d+", entries["version"].strip("\"'"))
     assert entries["description"]

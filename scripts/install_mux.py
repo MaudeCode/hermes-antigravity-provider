@@ -141,7 +141,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
         json.dumps(
             {
                 "bundle_version": _bundle_version(),
-                "source_repo": "rhgo1749/hermes-antigravity-acp",
+                "source_repo": "MaudeCode/hermes-antigravity-provider",
                 "files": hashes,
             },
             indent=2,

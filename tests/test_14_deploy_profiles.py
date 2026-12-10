@@ -29,7 +29,7 @@ REQUIRED = tuple(_load().REQUIRED)
 
 def _plugin_yaml(version: str) -> str:
     return (
-        "name: antigravity-acp-provider\n"
+        "name: hermes-antigravity-provider\n"
         "kind: model-provider\n"
         "version: 0.4.7\n"
     ).replace("0.4.7", version)

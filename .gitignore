@@ -33,3 +33,5 @@ build/
 
 # Local git worktrees (review/integration scratch).
 .worktrees/
+
+node_modules/

@@ -52,7 +52,7 @@ from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 PROVIDER = "antigravity-acp"
-PROVIDER_PLUGIN_NAME = "antigravity-acp-provider"
+PROVIDER_PLUGIN_NAME = "hermes-antigravity-provider"
 PIN_FILE = "par.txt"
 LAUNCH_CONFIG_FILE = "launch_config.json"
 # Hermes core's installer-owned provenance record (outside any plugin tree, so
@@ -67,7 +67,7 @@ STANDALONE_MANAGED_BY = "antigravity-acp-standalone-installer"
 # evidence: a copy of it can appear in any manually assembled tree, so its
 # presence proves nothing about ownership.
 LEGACY_STANDALONE_EVIDENCE = (PIN_FILE, LAUNCH_CONFIG_FILE)
-OFFICIAL_CATALOG_REPO = "rhgo1749/hermes-antigravity-acp"
+OFFICIAL_CATALOG_REPO = "MaudeCode/hermes-antigravity-provider"
 REQUIRED = (
     "plugin.yaml",
     "__init__.py",

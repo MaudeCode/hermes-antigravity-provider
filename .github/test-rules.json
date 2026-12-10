@@ -1,0 +1,7 @@
+{
+  "extends": "@maudecode/ci/rules/test-rules.base.json",
+  "root": "..",
+  "roots": ["tests"],
+  "filePattern": "\\.py$",
+  "baseline": ".github/test-rules-baseline.json"
+}

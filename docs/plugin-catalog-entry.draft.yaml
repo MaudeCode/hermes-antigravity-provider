@@ -6,9 +6,9 @@
 #
 # sha MUST be replaced with the full 40-hex commit SHA of the merged main
 # commit chosen at submission time (rule 2: exact SHA pins are mandatory).
-name: antigravity-acp-provider
-title: Hermes Antigravity ACP
-repo: https://github.com/rhgo1749/hermes-antigravity-acp
+name: hermes-antigravity-provider
+title: Hermes Antigravity Provider
+repo: https://github.com/MaudeCode/hermes-antigravity-provider
 sha: "<40-HEX-AT-SUBMISSION>"
 subdir: hermes-plugin/antigravity-acp
 version: 0.12.3
@@ -49,11 +49,11 @@ description: >-
   documented in docs/hermes-compatibility.md. Lineage: not a derivative of any listed
   antigravity plugin; different transport and architecture (Google's official
   ACP stdio server, not an agy CLI wrapper).
-maintainer: rhgo1749
+maintainer: MaudeCode
 tier: community
 category: models
 requires_hermes: ">=0.21.6"
-docs_url: https://github.com/rhgo1749/hermes-antigravity-acp/blob/main/docs/hermes-compatibility.md
+docs_url: https://github.com/MaudeCode/hermes-antigravity-provider/blob/main/docs/hermes-compatibility.md
 capabilities:
   provides_tools: []
   provides_hooks: []

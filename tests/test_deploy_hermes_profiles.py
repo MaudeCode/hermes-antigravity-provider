@@ -70,7 +70,7 @@ def test_deleted_profile_tombstones_are_not_targets(tmp_path: Path) -> None:
     tomb = deleted / "old" / "plugins" / "model-providers" / deploy.PROVIDER
     tomb.mkdir(parents=True)
     (tomb / "plugin.yaml").write_text(
-        "name: antigravity-acp-provider\nkind: model-provider\n", encoding="utf-8"
+        "name: hermes-antigravity-provider\nkind: model-provider\n", encoding="utf-8"
     )
     before = _tree(deleted)
     assert [name for name, _ in deploy.homes(home)] == ["default", "alpha", "beta"]

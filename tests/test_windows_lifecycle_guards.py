@@ -68,7 +68,7 @@ class LifecycleRemovalGuards(unittest.TestCase):
         target = self.home / "plugins/model-providers/antigravity-acp"
         target.mkdir(parents=True)
         (target / "foreign.txt").write_text("foreign fixture")
-        (target / "plugin.yaml").write_text("name: antigravity-acp-provider\nkind: model-provider\n")
+        (target / "plugin.yaml").write_text("name: hermes-antigravity-provider\nkind: model-provider\n")
         with self.assertRaises(ValueError):
             install.delete(self.home, self.prefix, self.bin_dir)
         self.assertTrue((target / "foreign.txt").exists())

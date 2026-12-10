@@ -1,0 +1,47 @@
+{
+  "counts": {
+    "clock-elapsed": {
+      "tests/design_c/test_c_conversation.py": 7,
+      "tests/design_c/test_c_disk_resume.py": 1,
+      "tests/design_c/test_c_parked_mcp.py": 3,
+      "tests/test_121_client_stabilization.py": 1,
+      "tests/test_121_mux_stabilization.py": 2,
+      "tests/test_issue23_request_cancel.py": 4,
+      "tests/test_issue24_f3_process_lease.py": 3,
+      "tests/test_issue24_f4_bounded_deletion.py": 1,
+      "tests/test_issue26_stage_trace.py": 1,
+      "tests/test_mux_session_inventory.py": 1,
+      "tests/test_native_video_blocks.py": 2,
+      "tests/test_parked_process_tree_native.py": 6,
+      "tests/test_runtime_safety_isolation.py": 1,
+      "tests/test_warm_process_pool.py": 2
+    },
+    "clock-sleep": {
+      "tests/design_c/fake_agy.py": 2,
+      "tests/design_c/test_c_conversation.py": 16,
+      "tests/design_c/test_c_issue116_quota_failover.py": 1,
+      "tests/design_c/test_c_media_thinking.py": 1,
+      "tests/design_c/test_c_open_serialization.py": 1,
+      "tests/design_c/test_c_parked_mcp.py": 23,
+      "tests/test_acp_interactive_login.py": 2,
+      "tests/test_acp_live_canary.py": 14,
+      "tests/test_acp_live_canary_parked.py": 1,
+      "tests/test_acp_probe_cleanup.py": 2,
+      "tests/test_acp_stderr_no_echo.py": 1,
+      "tests/test_clean_env_e2e_smoke.py": 1,
+      "tests/test_gateway_child_observation.py": 1,
+      "tests/test_gateway_e2e.py": 3,
+      "tests/test_issue23_request_cancel.py": 8,
+      "tests/test_issue24_f3_process_lease.py": 9,
+      "tests/test_issue24_f4_bounded_deletion.py": 1,
+      "tests/test_issue25_cgroup_containment_seam.py": 8,
+      "tests/test_issue25_detached_boundary.py": 6,
+      "tests/test_issue25_process_tree_lifetime.py": 4,
+      "tests/test_issue25_reaped_leader_boundary.py": 7,
+      "tests/test_issue26_stage_trace.py": 2,
+      "tests/test_parked_process_tree_native.py": 5,
+      "tests/test_warm_process_pool.py": 6
+    }
+  },
+  "exceptions": []
+}

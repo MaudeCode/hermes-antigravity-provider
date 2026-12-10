@@ -446,7 +446,7 @@ def test_resumed_reselection_refusal_falls_back_to_reported_default(
     requested = "fake-model-a-xhigh"
     default = "fake-model-b-high"
     _, client, rec = _resume_client(monkeypatch, tmp_path, refused_model=requested)
-    with caplog.at_level("INFO", logger=type(client).__module__):
+    with caplog.at_level("INFO", logger=type(client).__module__.partition(".")[0]):
         client._run_prompt_once(
             "continue", timeout_seconds=20, model=requested,
             affinity_key="conv-fail", resume_session_id="s-resume",

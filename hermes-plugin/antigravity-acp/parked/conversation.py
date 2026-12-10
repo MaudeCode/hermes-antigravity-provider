@@ -1884,10 +1884,11 @@ class Conversation:
         """Spawn/initialize/session-new can take tens of seconds: run them off-thread so cancel() returns within
         a poll interval (F1). A late-finishing open sees the generation moved on and cleans itself up."""
         done: dict[str, BaseException | None] = {}
+        failing = threading.Event()  # the opener's own _fail() advances gen while it still closes the child
 
         def opener() -> None:
             try:
-                self._open_and_prompt(gen, messages, tools, model, tools_fp, token, thinking)
+                self._open_and_prompt(gen, messages, tools, model, tools_fp, token, thinking, failing)
                 done["error"] = None
             except BaseException as exc:  # noqa: BLE001 - re-raised on the create thread
                 done["error"] = exc
@@ -1899,7 +1900,7 @@ class Conversation:
             th.join(0.2)
             if token.is_set():
                 raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
-            if self.gen != gen and th.is_alive():
+            if self.gen != gen and th.is_alive() and not failing.is_set():
                 raise ProviderError("superseded by a newer request")
         if token.is_set():
             raise self._fail(gen, "cancelled", CancelledByUser("request cancelled"))
@@ -2296,8 +2297,11 @@ class Conversation:
 
     def _open_and_prompt(self, gen: int, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None,
                          model: str | None, tools_fp: str, token: threading.Event,
-                         thinking: str | None = None) -> None:
-        """Open a fresh session for generation ``gen`` without holding self.lock, then install it."""
+                         thinking: str | None = None, failing: threading.Event | None = None) -> None:
+        """Open a fresh session for generation ``gen`` without holding self.lock, then install it.
+
+        ``failing`` is set before this opener fails its own generation, so the waiting create thread keeps
+        joining for the real error instead of reading the gen bump as an external supersession (HAP-10)."""
         open_exc: Exception | None = None
         session: AcpSession | None = None
         with _acp_open_guard():
@@ -2320,6 +2324,8 @@ class Conversation:
             except Exception as exc:
                 open_exc = exc
         if open_exc is not None:
+            if failing is not None:
+                failing.set()
             exc = open_exc
             with self.lock:
                 if self.conn is conn:

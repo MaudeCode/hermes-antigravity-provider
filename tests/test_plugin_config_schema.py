@@ -674,3 +674,67 @@ def test_configured_launch_command_and_args_from_env_and_config(monkeypatch, tmp
     )
     with pytest.raises(ValueError):
         parked._default_command()
+
+
+class _Launched(Exception):
+    pass
+
+
+_NATIVE_AGY_WRAPPER = "#!/bin/sh\n# managed by hermes-antigravity-acp\nexec '{target}' 'acp' \"$@\"\n"
+_PAR_WRAPPER = "#!/bin/sh\n# managed by hermes-antigravity-acp\nexec '{target}' \"$@\"\n"
+
+
+_ISOLATE = "--include-default-customizations=false"
+_PROFILE = ["--gemini-dir", "<profile>"]
+_AGENT = ["--agent", "hermes-parked"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher scripts")
+@pytest.mark.parametrize(
+    ("launch", "args", "added"),
+    [
+        ("agy", ["acp"], [_ISOLATE, *_PROFILE, *_AGENT]),
+        ("agy", ["acp", "--gemini-dir=/op/gemini"], [_ISOLATE, *_AGENT]),  # operator flags win, never doubled
+        ("agy", ["acp", "--agent", "mine", "-include-default-customizations=true", "--gemini-dir", "/op"], []),
+        ("wrapper:agy", [], [_ISOLATE, *_PROFILE, *_AGENT]),  # managed launcher pointed at `agy acp`
+        ("wrapper:par", [], []),  # pinned 1.5.2 server keeps _meta.antigravity.disabledTools only
+        ("fake", ["fake_acp.py"], []),
+        ("antigravity-acp-mux", [], []),
+    ],
+)
+def test_parked_turn_isolates_native_agy_acp_with_the_parked_profile(
+    monkeypatch, tmp_path, launch, args, added
+) -> None:
+    home = (tmp_path / "hermes").resolve()
+    _clear_acp_env(monkeypatch)
+    _load_standalone_parked(monkeypatch, home)
+    parked = importlib.import_module("antigravity_acp_mcp.client")
+    user_home = tmp_path / "user"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    local_bin = user_home / ".local" / "bin"
+    if launch.startswith("wrapper:"):
+        target = local_bin / ("agy" if launch == "wrapper:agy" else "agy_acp_server.par")
+        command = _fake_executable(local_bin / "antigravity-acp-official")
+        template = _NATIVE_AGY_WRAPPER if launch == "wrapper:agy" else _PAR_WRAPPER
+        Path(command).write_text(template.format(target=target), encoding="utf-8")
+    elif launch == "fake":
+        command = sys.executable
+    else:
+        command = _fake_executable(local_bin / launch)
+
+    launched: list[tuple[str, list[str]]] = []
+
+    def capture(command, args, **_kwargs):
+        launched.append((command, list(args)))
+        raise _Launched
+
+    monkeypatch.setattr(parked, "_registry", capture)
+    client = parked.AntigravityAcpMcpClient(acp_command=command, acp_args=args)
+    with pytest.raises(_Launched):
+        client._create_chat_completion(model="m", messages=[{"role": "user", "content": "hi"}])
+
+    profile = home / "cache" / "agy-parked-profile"
+    want = [str(profile) if arg == "<profile>" else arg for arg in added]
+    assert launched == [(command, [*args, *want])]  # the registry key and resume scope see these args
+    assert (profile / "agents" / "hermes-parked.md").is_file() == ("--gemini-dir" in added)

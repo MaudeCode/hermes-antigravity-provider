@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -685,16 +686,48 @@ def native_agy_command() -> str | None:
     return _installed_executable(Path.home() / ".local" / "bin" / name) or shutil.which("agy")
 
 
-def _launcher_installed(command: str) -> bool:
+def _launcher_path(command: str) -> str | None:
+    """The installed executable ``command`` runs: a path as given, else the user local bin, then PATH."""
     path = Path(command).expanduser()
     if path.is_absolute() or len(path.parts) > 1:
-        return _installed_executable(path) is not None
-    return bool(_installed_executable(Path.home() / ".local" / "bin" / command) or shutil.which(command))
+        return _installed_executable(path)
+    return _installed_executable(Path.home() / ".local" / "bin" / command) or shutil.which(command)
+
+
+def _launcher_installed(command: str) -> bool:
+    return _launcher_path(command) is not None
+
+
+def _launcher_name(command: str) -> str:
+    return command.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
 def is_default_launcher(command: str) -> bool:
     """True when ``command`` names the official managed launcher (the profile default)."""
-    return command.replace("\\", "/").rsplit("/", 1)[-1].lower() in _OFFICIAL_LAUNCHER_NAMES
+    return _launcher_name(command) in _OFFICIAL_LAUNCHER_NAMES
+
+
+# The exec line ``scripts/install_official.py --native-agy`` writes into the managed launcher.
+_MANAGED_AGY_ACP_EXEC = re.compile(
+    r'^"([^"]+)" acp %\*$' if os.name == "nt" else r"^exec '((?:[^']|'\\'')*)' 'acp' \"\$@\"$", re.MULTILINE
+)
+
+
+def launches_native_agy_acp(command: str, args: Sequence[str] = ()) -> bool:
+    """True when ``(command, args)`` starts Google's native ``agy acp``: directly, or through the
+    managed ``antigravity-acp-official`` launcher pointed at it."""
+    if _launcher_name(command) in {"agy", "agy.exe"}:
+        return list(args[:1]) == list(NATIVE_AGY_ARGS)
+    path = _launcher_path(command) if is_default_launcher(command) else None
+    if path is None:
+        return False
+    try:
+        with open(path, encoding="utf-8") as launcher:
+            text = launcher.read(4096)
+    except (OSError, UnicodeError):
+        return False
+    match = _MANAGED_AGY_ACP_EXEC.search(text)
+    return bool(match) and _launcher_name(match.group(1)) in {"agy", "agy.exe"}
 
 
 def resolve_launch(

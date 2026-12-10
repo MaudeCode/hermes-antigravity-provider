@@ -4,6 +4,7 @@ argv[1]: JSON behaviour {"script": [[step, ...] per prompt, ...], "log": path, "
 "startup_stderr": [line, ...] written to stderr before serving (issue #127 plan-dump shape)}
 steps: {"call": {"name": str, "arguments": {...}}}  POST tools/call to the session's MCP server, wait for the answer
        {"text": str}                                 agent_message_chunk
+       {"thought": str}                              agent_thought_chunk (reasoning)
        {"echo_last": true}                            agent_message_chunk with the last tool answer text
        {"silent": seconds}                            sleep without any output
        {"stderr": str}                                one line on stderr
@@ -105,6 +106,8 @@ def run_prompt(rid, sid, text, steps, token):
                          "status": "failed" if ans.get("isError") or ans.get("error") else "completed"})
         elif "text" in step:
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": step["text"]}})
+        elif "thought" in step:
+            update(sid, {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": step["thought"]}})
         elif step.get("echo_last"):
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": last}})
         elif "silent" in step:

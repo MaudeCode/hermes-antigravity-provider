@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
+import contextvars
 import hashlib
 import json
 import os
+import queue
 import shutil
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -259,6 +262,121 @@ def _completion(result: dict, model: str) -> SimpleNamespace:
     return completion
 
 
+def _delta_chunk(model: str, kind: str, text: str) -> SimpleNamespace:
+    reasoning = text if kind == "reasoning" else None
+    delta = SimpleNamespace(role="assistant", content=None if reasoning else text, tool_calls=None,
+                            reasoning_content=reasoning, reasoning=reasoning, reasoning_details=None)
+    return SimpleNamespace(choices=[SimpleNamespace(index=0, delta=delta, finish_reason=None)], model=model,
+                           usage=None)
+
+
+def _unsent(full: str | None, sent: str) -> str | None:
+    """The part of ``full`` the live deltas did not already carry (a nudge re-ask streams its reasoning twice)."""
+    if not full or sent.endswith(full):
+        return None
+    return full[len(sent):] if full.startswith(sent) else full
+
+
+_END = object()
+
+
+class LiveStreamChunks:
+    """HAP-3: ``stream=True`` result that yields chunks while the ACP step runs.
+
+    The turn runs on a worker thread from construction: text/reasoning deltas stream as they arrive, then
+    the terminal chunk (tool calls, finish_reason, anything not yet streamed) and the usage chunk. Sync
+    (``for``) and async (``async for``) iteration share one consumption cursor; indexing drains the turn.
+    Leaving iteration early (or ``close()``) interrupts the step. Response-level attributes such as
+    ``antigravity_usage_observations`` are set once the turn completes.
+    """
+
+    def __init__(self, turn: Callable[[Callable[[str, str], None]], SimpleNamespace], model: str,
+                 interrupt: Callable[[], None]) -> None:
+        self._model = model
+        self._interrupt = interrupt
+        self._queue: queue.Queue[Any] = queue.Queue()
+        self._chunks: list[SimpleNamespace] = []
+        self._ended = False
+        self._finished = threading.Event()
+        self.antigravity_usage_observations: Any = None
+        ctx = contextvars.copy_context()  # the turn reads Hermes session identity from contextvars
+        self._thread = threading.Thread(target=ctx.run, args=(self._work, turn), name="acp-stream", daemon=True)
+        self._thread.start()
+
+    def _work(self, turn: Callable[[Callable[[str, str], None]], SimpleNamespace]) -> None:
+        sent = {"text": "", "reasoning": ""}
+
+        def on_delta(kind: str, text: str) -> None:
+            sent[kind] += text
+            self._queue.put(_delta_chunk(self._model, kind, text))
+
+        try:
+            chunks = completion_to_stream_chunks(turn(on_delta))
+            delta = chunks[0].choices[0].delta
+            delta.content = _unsent(delta.content, sent["text"])
+            delta.reasoning_content = delta.reasoning = _unsent(delta.reasoning_content, sent["reasoning"])
+            for key, value in vars(chunks).items():
+                setattr(self, key, value)
+            for chunk in chunks:
+                self._queue.put(chunk)
+            self._queue.put(_END)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the consuming thread
+            self._queue.put(exc)
+        finally:
+            self._finished.set()
+
+    def _pull(self) -> bool:
+        """Append the next chunk to ``_chunks``; False once the turn ended. Re-raises the turn's error."""
+        if self._ended:
+            return False
+        item = self._queue.get()
+        if item is _END or isinstance(item, BaseException):
+            self._ended = True
+            if item is _END:
+                return False
+            raise item
+        self._chunks.append(item)
+        return True
+
+    def close(self) -> None:
+        if not self._finished.is_set():
+            self._interrupt()
+
+    def __iter__(self):
+        i = 0
+        try:
+            while i < len(self._chunks) or self._pull():
+                yield self._chunks[i]
+                i += 1
+        finally:
+            self.close()
+
+    async def _aiter(self):
+        i = 0
+        try:
+            while i < len(self._chunks) or await asyncio.to_thread(self._pull):
+                yield self._chunks[i]
+                i += 1
+        finally:
+            self.close()
+
+    def __aiter__(self):
+        return self._aiter()
+
+    def __getitem__(self, index: int) -> SimpleNamespace:
+        while self._pull():
+            pass
+        return self._chunks[index]
+
+    def __len__(self) -> int:
+        while self._pull():
+            pass
+        return len(self._chunks)
+
+    def __bool__(self) -> bool:  # never drain the turn just to test truthiness
+        return True
+
+
 class AntigravityAcpMcpClient:
     """OpenAI-client-compatible facade: one ACP prompt per Hermes user turn, tools over a parked MCP endpoint."""
 
@@ -303,33 +421,51 @@ class AntigravityAcpMcpClient:
         )
         key = _conversation_affinity(messages, os.getcwd())
         thinking = thinking_level(reasoning_effort, raw_env)
-        for attempt in range(2):
-            conv = registry.get(key)
-            token = threading.Event()  # request-scoped cancel token
-            with self._inflight_lock:
-                self._inflight = (conv, token)
-            try:
-                result = conv.run(messages, tools, model, token, thinking)
-                if result.get("guest"):
-                    guest = registry.guest()
+        conv = registry.get(key)
+        token = threading.Event()  # request-scoped cancel token
+        with self._inflight_lock:
+            self._inflight = (conv, token)
+
+        def turn(on_delta: Callable[[str, str], None] | None = None) -> SimpleNamespace:
+            nonlocal conv
+            for attempt in range(2):
+                if attempt:
+                    conv = registry.get(key)
                     with self._inflight_lock:
-                        self._inflight = (guest, token)
-                    try:
-                        result = guest.run(messages, tools, model, token, thinking)
-                    finally:
-                        guest.close()
-                break
-            except ConversationClosed:
-                if attempt == 0 and getattr(conv, "_reaped_idle", False) and not token.is_set():
-                    continue
-                raise
-            finally:
-                with self._inflight_lock:
-                    self._inflight = None
-                if conv.stateless:
-                    conv.close()
-        completion = _completion(result, model or "antigravity-acp-mcp")
-        return completion_to_stream_chunks(completion) if stream else completion
+                        self._inflight = (conv, token)
+                try:
+                    result = conv.run(messages, tools, model, token, thinking, on_delta=on_delta)
+                    if result.get("guest"):
+                        guest = registry.guest()
+                        with self._inflight_lock:
+                            self._inflight = (guest, token)
+                        try:
+                            result = guest.run(messages, tools, model, token, thinking, on_delta=on_delta)
+                        finally:
+                            guest.close()
+                    break
+                except ConversationClosed:
+                    if attempt == 0 and getattr(conv, "_reaped_idle", False) and not token.is_set():
+                        continue
+                    raise
+                finally:
+                    with self._inflight_lock:
+                        self._inflight = None
+                    if conv.stateless:
+                        conv.close()
+            return _completion(result, model or "antigravity-acp-mcp")
+
+        if not stream:
+            return turn()
+        return LiveStreamChunks(turn, model or "antigravity-acp-mcp", lambda: self._interrupt(token))
+
+    def _interrupt(self, token: threading.Event) -> None:
+        """A live stream was left early: end its step (non-terminal, unlike ``cancel``; the child stays warm)."""
+        token.set()
+        with self._inflight_lock:
+            inflight = self._inflight
+        if inflight is not None and inflight[1] is token:
+            inflight[0].wake()
 
     def cancel(self) -> None:
         """Hermes interrupt path (``client_lifecycle._abort_request_slot_client`` prefers ``cancel``)."""

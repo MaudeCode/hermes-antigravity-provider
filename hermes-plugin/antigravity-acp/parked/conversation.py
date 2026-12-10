@@ -91,6 +91,7 @@ from .session import AcpSession, new_session, resume_session, switch_model
 logger = logging.getLogger(__name__)
 
 STEP_DEADLINE_SECONDS = 300.0  # per model step (no ACP activity); covers long xhigh thinking steps (< 900s watchdog)
+POLL_SECONDS = 0.2  # _await re-checks cancel/retire/rate-limit/step-deadline at least this often
 COLLECT_WINDOW_SECONDS = 0.05  # gather near-simultaneous tools/call into one tool_calls (agy is sequential: S1b)
 IDLE_TTL_SECONDS = 1800.0  # an idle conversation's warm agy child is reaped after this
 MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a warm agy child (LRU beyond it)
@@ -1463,6 +1464,8 @@ class Conversation:
         self.owner_token: threading.Event | None = None
         self.text: list[str] = []
         self.reasoning: list[str] = []
+        self._text_live = False  # HAP-3: this attempt's reply text is streaming (no longer held as degenerate)
+        self._wake_pending = False  # HAP-3: one coalesced "update" wake event is queued
         # Adapter-local usage estimate (usage_contract rule 1): estimated tokens of
         # text sent INTO the current native session, and estimated tokens the server
         # has GENERATED in it.  Never server-reported readings; reset on _retire
@@ -1551,8 +1554,12 @@ class Conversation:
     # ---- public ---------------------------------------------------------------------------------------------
 
     def run(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, model: str | None,
-            token: threading.Event | None = None, thinking: str | None = None) -> dict:
+            token: threading.Event | None = None, thinking: str | None = None,
+            on_delta: Callable[[str, str], None] | None = None) -> dict:
         """Serve one create. Returns {"text", "reasoning", "tool_calls": [ParkedCall], "finish_reason"}.
+
+        HAP-3: ``on_delta(kind, text)`` (kind ``"text"`` or ``"reasoning"``) receives the final prompt's
+        chunks live, on this thread, while the step runs; once one was delivered no failover replays the turn.
 
         Issue #116: a retryable ``RateLimited`` means the mux already quarantined
         the lane this conversation's child was bound to; the retired session and
@@ -1571,6 +1578,14 @@ class Conversation:
             self.step_deadline * (1 + max_failovers)
             if self.failover_deadline is None else self.failover_deadline
         )
+        delivered = False
+
+        def deliver(kind: str, text: str) -> None:
+            nonlocal delivered
+            delivered = True
+            assert on_delta is not None
+            on_delta(kind, text)
+
         is_guest = False
         try:
             while True:
@@ -1579,9 +1594,9 @@ class Conversation:
                     if "guest" in started:
                         is_guest = True
                         return started
-                    return self.finish(started)
+                    return self.finish(started, on_delta=deliver if on_delta is not None else None)
                 except (RateLimited, ModelUnsupported) as exc:
-                    if (retries <= 0 or time.monotonic() > deadline
+                    if (delivered or retries <= 0 or time.monotonic() > deadline
                             or (token is not None and token.is_set())):
                         raise
                     retries -= 1
@@ -1736,7 +1751,7 @@ class Conversation:
                     call.answer(answer_text, answer_images)
                 self.handed = []
                 self.last_activity = time.monotonic()
-                self.text, self.reasoning = [], []
+                self.text, self.reasoning, self._text_live = [], [], False
                 self.occupancy, self.frame_usage = None, None
             elif decision.kind == "continue":
                 gen = self.gen
@@ -1790,7 +1805,8 @@ class Conversation:
                 "messages": messages, "tools": tools, "model": model,
                 "tools_fp": tools_fp, "token": token, "thinking": thinking}
 
-    def finish(self, h: dict, on_open: Callable[[], None] | None = None) -> dict:
+    def finish(self, h: dict, on_open: Callable[[], None] | None = None,
+               on_delta: Callable[[str, str], None] | None = None) -> dict:
         """Open the session (or attempt disk-resume / in-place switch) if ``begin`` asked for it, then wait for
         the step result. ``on_open`` runs once the open/resume/switch attempt is over (success or failure); the
         gateway uses it to release its child-cap slot."""
@@ -1806,7 +1822,7 @@ class Conversation:
         finally:
             if on_open is not None:
                 on_open()
-        return self._await(h["messages"], gen, h["token"])
+        return self._await(h["messages"], gen, h["token"], on_delta)
 
     def _switch_in_place(self, h: dict) -> int:
         """Issue #180: attempt the mid-session model/thinking switch OUTSIDE self.lock.
@@ -2004,6 +2020,7 @@ class Conversation:
                     thinking=thinking,
                     switch_model_if_needed=model_changed,
                     previous_effective_model=str(ckpt.get("effective_model") or ""),
+                    on_wake=self.wake,
                 )
             except Exception as exc:  # noqa: BLE001 - provider failures surface; resume failures degrade to replay
                 resume_exc = exc
@@ -2078,6 +2095,16 @@ class Conversation:
             session.close()
             raise abort
         return None
+
+    def wake(self) -> None:
+        """Wake a waiting ``_await`` now: a streamed chunk arrived, or its token was set (HAP-3).
+
+        Coalesced to one queued event; ``_await`` clears the flag BEFORE it drains, so a chunk queued after
+        that drain always queues a fresh wake.
+        """
+        if not self._wake_pending:
+            self._wake_pending = True
+            self.events.put((-1, "update", None))
 
     def cancel(self, token: threading.Event | None = None) -> None:
         """Hermes interrupt (request-scoped facade ``cancel()``).
@@ -2289,7 +2316,7 @@ class Conversation:
                                   on_our_tool_completed=server.mark_completed)
             try:
                 session = new_session(conn, mcp_server=server.acp_mcp_server_config(), gate=gate, model=model,
-                                      thinking=thinking)
+                                      thinking=thinking, on_wake=self.wake)
             except Exception as exc:
                 open_exc = exc
         if open_exc is not None:
@@ -2367,7 +2394,7 @@ class Conversation:
         self._sent_est += image_estimate_tokens(
             sum(1 for b in blocks if isinstance(b, dict) and b.get("type") == "image")
         )
-        self.text, self.reasoning = [], []
+        self.text, self.reasoning, self._text_live = [], [], False
         self.occupancy, self.frame_usage = None, None
         self.last_activity = time.monotonic()
 
@@ -2543,7 +2570,7 @@ class Conversation:
                     native_session_id=native_session_id,
                 )
 
-    def _drain_updates(self, gen: int) -> None:
+    def _drain_updates(self, gen: int, on_delta: Callable[[str, str], None] | None = None) -> None:
         with self.lock:
             session = self.session if self.gen == gen else None
         if session is None:
@@ -2558,8 +2585,11 @@ class Conversation:
             content = u.get("content") or {}
             if kind == "agent_message_chunk" and content.get("type", "text") == "text":
                 self.text.append(str(content.get("text") or ""))
+                self._stream_text(on_delta, self.text[-1])
             elif kind == "agent_thought_chunk" and content.get("type", "text") == "text":
                 self.reasoning.append(str(content.get("text") or ""))
+                if on_delta is not None and self.reasoning[-1] and not self._pending_prompts:
+                    on_delta("reasoning", self.reasoning[-1])
         current_step_seq, usage_entries = self._drain_session_usage(session)
         if usage_entries:
             self.last_activity = time.monotonic()
@@ -2567,6 +2597,25 @@ class Conversation:
                 if step_seq == current_step_seq:
                     self._observe_usage_frame(frame)
             self._flush_usage(usage_entries)
+
+    def _stream_text(self, on_delta: Callable[[str, str], None] | None, chunk: str, *,
+                     final: bool = False) -> None:
+        """Stream reply text of the final prompt (never an intermediate replay part).
+
+        A reply that could still be ``degenerate`` (blank, or <= 8 chars of punctuation) is held back: it may
+        be nudged and discarded. ``final`` releases whatever is held because the attempt is the answer.
+        """
+        if on_delta is None or self._pending_prompts:
+            return
+        if self._text_live:
+            if chunk:
+                on_delta("text", chunk)
+            return
+        held = "".join(self.text)
+        if final or (held.strip() and not degenerate(held)):
+            self._text_live = True
+            if held:
+                on_delta("text", held)
 
     def _usage_observation(self) -> dict[str, Any] | None:
         """Latest ``usage_update`` frame readings as ONE explicitly-unverified observation channel.
@@ -2625,7 +2674,8 @@ class Conversation:
         self._gen_output_est += output_est  # the server keeps this output in context for later turns
         return usage
 
-    def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event) -> dict:
+    def _await(self, messages: list[dict[str, Any]], gen: int, token: threading.Event,
+               on_delta: Callable[[str, str], None] | None = None) -> dict:
         step_deadline = self.step_deadline
         while True:
             if token.is_set():
@@ -2635,17 +2685,20 @@ class Conversation:
                 retire_reason = self.retire_reason
             if retired:
                 raise ProviderError(f"Antigravity session ended ({retire_reason})")
-            self._drain_updates(gen)
+            self._drain_updates(gen, on_delta)
             conn = self.conn
             if conn is not None and conn.saw_rate_limit:
                 raise self._fail(gen, "rate-limit", RateLimited("Antigravity reported 429 RESOURCE_EXHAUSTED"),
                                  drop_conn=True)
             try:
-                egen, kind, payload = self.events.get(timeout=0.2)
+                egen, kind, payload = self.events.get(timeout=POLL_SECONDS)
             except queue.Empty:
                 if time.monotonic() - self.last_activity > step_deadline:
                     raise self._fail(gen, "step-timeout", StepTimeout(
                         f"no Antigravity activity for {step_deadline:.0f}s")) from None
+                continue
+            if kind == "update":
+                self._wake_pending = False  # cleared before the drain at the loop top
                 continue
             if egen != gen:
                 if kind == "call":
@@ -2672,6 +2725,9 @@ class Conversation:
                         g2, k2, p2 = self.events.get(timeout=left) if left > 0 else self.events.get_nowait()
                     except queue.Empty:
                         break
+                    if k2 == "update":
+                        self._wake_pending = False  # the drain below picks the chunk up
+                        continue
                     if g2 == gen and k2 == "call":
                         if p2.state == "parked":
                             calls.append(p2)
@@ -2680,7 +2736,7 @@ class Conversation:
                         break
                 if not calls:
                     continue
-                self._drain_updates(gen)
+                self._drain_updates(gen, on_delta)
                 retired_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
                 with self.lock:
                     if self.gen != gen or token.is_set():
@@ -2693,11 +2749,12 @@ class Conversation:
                     elif self.terminal_tools and all(c.name in self.terminal_tools for c in calls):
                         retired_usage = self._retire("terminal-handout")  # caller ends on this tool (e.g. SubagentHandback)
                 self._flush_usage(retired_usage)
+                self._stream_text(on_delta, "", final=True)
                 return {"text": "".join(self.text), "reasoning": "".join(self.reasoning), "tool_calls": calls,
                         "finish_reason": "tool_calls", "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
             if kind == "end":
-                self._drain_updates(gen)
+                self._drain_updates(gen, on_delta)
                 if payload.stop_reason == "cancelled":
                     raise self._fail(gen, "prompt-cancelled", CancelledByUser("prompt cancelled"))
                 with self.lock:
@@ -2760,11 +2817,12 @@ class Conversation:
                         self._ckpt_persisted = True
                 if ckpt_to_save is not None:
                     save_parked_checkpoint(self._resume_store_path, self.key, ckpt_to_save, ttl_seconds=ckpt_ttl)
+                self._stream_text(on_delta, "", final=True)
                 return {"text": "".join(self.text), "reasoning": "".join(self.reasoning), "tool_calls": [],
                         "finish_reason": payload.finish_reason, "usage": turn_usage,
                         "usage_observation": self._usage_observation()}
             if kind == "guard-loop":
-                self._drain_updates(gen)
+                self._drain_updates(gen, on_delta)
                 retired_usage = []
                 turn_usage = None
                 with self.lock:

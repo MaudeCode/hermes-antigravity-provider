@@ -7,6 +7,7 @@ steps: {"call": {"name": str, "arguments": {...}}}  POST tools/call to the sessi
        {"thought": str}                              agent_thought_chunk (reasoning)
        {"echo_last": true}                            agent_message_chunk with the last tool answer text
        {"silent": seconds}                            sleep without any output
+       {"gate": true}                                 hold until the client sends x/open_gate (bounded 10s), log gate_open
        {"stderr": str}                                one line on stderr
        {"error": {...}}                               JSON-RPC error reply for the prompt (provider-failure shape; ends the turn)
        {"foreign": true}                              a tool_call update that is not ours (native tool running)
@@ -16,6 +17,7 @@ config_options       configOptions list passed through by session/new
 reject_mid_session_switch  refuse session/set_model / session/set_config_option once the session has prompted
 Prompts are numbered across fake processes (counted from the log), so a respawned child continues the script.
 A prompt with no script entry answers "ok". session/cancel ends the in-flight prompt with stopReason cancelled.
+x/open_gate releases every gate step; x/sync answers {} once every earlier message was handled.
 The log file gets one JSON line per event: {"ev": "prompt"|"new"|"answer"|"cancel"|"set_model"|"set_config_option", ...}.
 """
 
@@ -31,6 +33,7 @@ for _info_line in B.get("startup_stderr", []):
     sys.stderr.write(_info_line + "\n")
 sys.stderr.flush()
 lock = threading.Lock()
+gate = threading.Event()
 state = {"sessions": {}, "n_prompt": 0, "inflight": None, "next_sid": 0, "client_pending": {}, "prompted": set()}
 
 
@@ -112,6 +115,8 @@ def run_prompt(rid, sid, text, steps, token):
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": last}})
         elif "silent" in step:
             time.sleep(step["silent"])
+        elif step.get("gate"):
+            log(ev="gate_open", sid=sid, opened=gate.wait(10.0))
         elif step.get("foreign"):
             update(sid, {"sessionUpdate": "tool_call", "toolCallId": "native1", "status": "in_progress",
                          "title": "view_file"})
@@ -176,6 +181,10 @@ def main():
             emit({"jsonrpc": "2.0", "id": rid, "result": {
                 "protocolVersion": 1, "agentInfo": {"name": "antigravity-acp", "version": B.get("version", "1.5.2")},
                 "agentCapabilities": acaps}})
+        elif method in ("x/open_gate", "x/sync"):
+            if method == "x/open_gate":
+                gate.set()
+            emit({"jsonrpc": "2.0", "id": rid, "result": {}})
         elif method == "session/close":
             log(ev="close_session", sid=params.get("sessionId"))
             err_code = B.get("session_close_error")

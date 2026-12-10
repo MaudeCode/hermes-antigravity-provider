@@ -39,8 +39,10 @@ def _plugin_version() -> str:
     return _manifest_version(_read(PLUGIN_MANIFEST), "plugin.yaml")
 
 
-def _readme_pin(pattern: str, label: str) -> str:
+def _readme_pin(pattern: str, label: str, *, required: bool = True) -> str | None:
     matches = re.findall(pattern, _read(README))
+    if not matches and not required:
+        return None
     assert matches, f"README has no {label} pin matching {pattern!r}"
     assert len(set(matches)) == 1, f"README {label} pins disagree: {sorted(set(matches))}"
     return matches[0]
@@ -57,11 +59,23 @@ def test_catalog_draft_matches_plugin_manifest():
 
 def test_readme_current_release_pins_match_plugin_manifest():
     declared = _plugin_version()
-    clone = _readme_pin(rf"git clone --branch v({SEMVER})", "clone --branch")
-    tag_link = _readme_pin(rf"releases/tag/v({SEMVER})", "release tag link")
+    standalone = _readme_pin(
+        rf"\|\s*Standalone\s*\|\s*\[v({SEMVER})\]\([^)]+/releases(?:/tag/v{SEMVER})?\)",
+        "standalone status",
+    )
     disclosure = _readme_pin(rf"result for v({SEMVER})", "current-release disclosure")
-    for label, value in (("clone --branch", clone), ("release tag link", tag_link),
-                         ("disclosure", disclosure)):
+    standalone_note = _readme_pin(rf"standalone ({SEMVER}) pins", "standalone install note")
+    clone = _readme_pin(rf"git clone --branch v({SEMVER})", "clone --branch", required=False)
+    tag_link = _readme_pin(rf"releases/tag/v({SEMVER})", "release tag link", required=False)
+    for label, value in (
+        ("standalone status", standalone),
+        ("disclosure", disclosure),
+        ("standalone install note", standalone_note),
+        ("clone --branch", clone),
+        ("release tag link", tag_link),
+    ):
+        if value is None:
+            continue
         assert value == declared, (
             f"README {label} pin v{value} does not match the canonical "
             f"hermes-plugin/antigravity-acp/plugin.yaml version {declared}; "

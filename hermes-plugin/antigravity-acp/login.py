@@ -179,6 +179,98 @@ def _child_env(*, isolated_home: str | None = None) -> dict[str, str]:
     return env
 
 
+def _port_from_auth_url(auth_url: str) -> int | None:
+    """The loopback port the vendor server bound on THIS host.
+
+    ``_safe_auth_url`` has already refused anything whose ``redirect_uri`` is
+    not exactly one ``http://127.0.0.1:<port>/``, so this only re-reads that
+    validated port. Returns ``None`` for any other shape instead of raising:
+    it runs mid-authentication, where a formatting bug must never abort a
+    login that would otherwise succeed.
+    """
+    try:
+        redirect_values = parse_qs(urlsplit(auth_url).query).get("redirect_uri", [])
+        if len(redirect_values) != 1:
+            return None
+        return urlsplit(redirect_values[0]).port
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _reachable_host() -> str:
+    """An address another machine can reach this host on, or ``"<host>"``.
+
+    The default route's source address is the address a peer would use.
+    ``hostname -I`` is deliberately not consulted: it is missing on macOS and
+    minimal containers, and on Linux it lists bridge/VPN addresses first, so
+    the first token is often one no peer can reach. When the probe is
+    unavailable the placeholder keeps the printed command usable.
+    """
+    try:
+        probe = subprocess.run(["ip", "route", "get", "192.0.2.1"],
+                               capture_output=True, text=True, timeout=5)
+        tokens = probe.stdout.split() if probe.returncode == 0 else []
+        if "src" in tokens:
+            address = tokens[tokens.index("src") + 1]
+            if address and not address.startswith("127."):
+                return address
+    except (OSError, IndexError, subprocess.SubprocessError):
+        pass
+    return "<host>"
+
+
+def _tunnel_guidance(auth_url: str, expires_in: float) -> list[str] | None:
+    """Printable instructions for reaching a loopback-only login port from elsewhere.
+
+    The OAuth callback is ``http://127.0.0.1:<port>/`` bound on the machine
+    running this script, so a browser anywhere else resolves 127.0.0.1 to
+    itself and delivers the authorization code to a dead port. Returns ``None``
+    when the port cannot be read. Never repeats the auth URL (it carries a live
+    authorization code) and never names a vendor credential file.
+
+    Advisory only: never raises, because it is appended mid-authentication.
+    """
+    port = _port_from_auth_url(auth_url)
+    if port is None:
+        return None
+    try:
+        user = os.environ.get("USER") or os.environ.get("LOGNAME") or "<user>"
+        return [
+            "",
+            "Listening on 127.0.0.1:%d — reachable only from THIS machine." % port,
+            "If your browser runs elsewhere, forward the port first, from the machine",
+            "with the browser, and leave it open until this command finishes:",
+            "",
+            "    ssh -N -L %d:127.0.0.1:%d %s@%s" % (port, port, user, _reachable_host()),
+            "",
+            "Then open the URL above there. The browser's 'authentication successful'",
+            "page appears even when the code never arrives, so wait for this command's",
+            "own completion line:",
+            "",
+            "    Official ACP authenticate completed. Model inference was not run.",
+            "",
+            "A timeout instead means the code never reached this machine. This URL",
+            "expires in %d seconds and the port changes on every run."
+            % int(max(expires_in, 0)),
+            "",
+        ]
+    except Exception:
+        # Advisory text only; it must never take down authentication.
+        return None
+
+
+def _show_login_url(output: TextIO, auth_url: str, expires_in: float) -> None:
+    """Print the sign-in URL, then (best effort) how to reach its loopback port.
+
+    The banner line stays first and byte-identical to the pre-hint output.
+    """
+    output.write("Open this Google sign-in URL privately in your browser:\n" + auth_url + "\n")
+    guidance = _tunnel_guidance(auth_url, expires_in)
+    if guidance:
+        output.write("\n".join(guidance))
+    output.flush()
+
+
 def run_login(command: list[str], *, env: dict[str, str], method: str,
               timeout: float, output: TextIO,
               confirm_method=None) -> None:
@@ -268,8 +360,7 @@ def run_login(command: list[str], *, env: dict[str, str], method: str,
                 if url is not None:
                     if phase != "authenticate" or shown_url:
                         raise LoginError("Unexpected login URL; refused.")
-                    output.write("Open this Google sign-in URL privately in your browser:\n" + url + "\n")
-                    output.flush()
+                    _show_login_url(output, url, deadline - time.monotonic())
                     shown_url = True
                 continue
             try:
@@ -376,8 +467,7 @@ def run_login(command: list[str], *, env: dict[str, str], method: str,
                         "Unexpected login URL after the server response; "
                         "authentication may have completed. Check before retrying."
                     )
-                output.write("Open this Google sign-in URL privately in your browser:\n" + url + "\n")
-                output.flush()
+                _show_login_url(output, url, deadline - time.monotonic())
                 shown_url = True
     if overflow.is_set():
         raise LoginError(

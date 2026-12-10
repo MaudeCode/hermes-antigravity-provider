@@ -527,3 +527,88 @@ def test_platform_normalization():
     assert login._normalize_platform("Windows", "aarch64") == ("windows", "arm64")
     assert login._normalize_platform("Linux", "arm64") == ("linux", "aarch64")
     assert login._normalize_platform("Darwin", "aarch64") == ("darwin", "arm64")
+
+
+BANNER = "Open this Google sign-in URL privately in your browser:"
+AUTH_URL = ("https://accounts.google.com/o/oauth2/v2/auth?client_id=fake-client"
+            "&response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A12345%2F"
+            "&state=fake-state")
+
+
+def test_tunnel_hint_follows_the_unchanged_banner(tmp_path, monkeypatch):
+    login = load_login()
+    monkeypatch.setattr(login, "_reachable_host", lambda: "192.0.2.10")
+    cmd, env, _ = server(tmp_path)
+    output = io.StringIO()
+    login.run_login(cmd, env=env, method="oauth-personal", timeout=5, output=output)
+    rendered = output.getvalue()
+    # The banner line is first and byte-identical; the hint is appended after it.
+    assert rendered.startswith(BANNER + "\nhttps://accounts.google.com/")
+    assert rendered.count("accounts.google.com") == 1
+    assert "Listening on 127.0.0.1:12345" in rendered
+    assert "ssh -N -L 12345:127.0.0.1:12345 " in rendered
+    assert "@192.0.2.10" in rendered
+    # The completion signal is the driver's own line, never a vendor cred path.
+    assert "Official ACP authenticate completed. Model inference was not run." in rendered
+    assert "acp_token" not in rendered
+    assert "expires in" in rendered
+
+
+def test_tunnel_guidance_reports_the_configured_expiry():
+    login = load_login()
+    guidance = login._tunnel_guidance(AUTH_URL, 60)
+    assert guidance is not None
+    assert "expires in 60 seconds" in "\n".join(guidance)
+
+
+def test_tunnel_guidance_never_raises_on_malformed_urls():
+    login = load_login()
+    base = ("https://accounts.google.com/o/oauth2/v2/auth"
+            "?client_id=fake-client&response_type=code")
+    for candidate in (
+        "",
+        base,
+        base + "&redirect_uri=a&redirect_uri=b",
+        base + "&redirect_uri=http%3A%2F%2F127.0.0.1%3Anot-a-port%2F",
+        None,
+    ):
+        assert login._tunnel_guidance(candidate, 330) is None
+
+
+def test_reachable_host_uses_the_default_route_source(monkeypatch):
+    login = load_login()
+
+    class RoutedProbe:
+        returncode = 0
+        stdout = "192.0.2.1 via 192.168.100.1 dev eth0 src 192.168.100.52 uid 1000\n"
+
+    monkeypatch.setattr(login.subprocess, "run", lambda *a, **k: RoutedProbe())
+    assert login._reachable_host() == "192.168.100.52"
+
+
+def test_reachable_host_falls_back_to_placeholder(monkeypatch):
+    login = load_login()
+
+    def missing_command(*args, **kwargs):
+        raise OSError("ip: command not found")
+
+    monkeypatch.setattr(login.subprocess, "run", missing_command)
+    assert login._reachable_host() == "<host>"
+
+    class FailedProbe:
+        returncode = 1
+        stdout = ""
+
+    monkeypatch.setattr(login.subprocess, "run", lambda *a, **k: FailedProbe())
+    assert login._reachable_host() == "<host>"
+
+    class LoopbackProbe:
+        returncode = 0
+        stdout = "192.0.2.1 dev lo src 127.0.0.1 uid 1000\n"
+
+    monkeypatch.setattr(login.subprocess, "run", lambda *a, **k: LoopbackProbe())
+    assert login._reachable_host() == "<host>"
+
+    guidance = login._tunnel_guidance(AUTH_URL, 330)
+    assert guidance is not None
+    assert any("@<host>" in line for line in guidance)

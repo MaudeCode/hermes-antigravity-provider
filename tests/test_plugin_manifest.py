@@ -173,6 +173,12 @@ def test_no_secret_environment_reads_outside_declared_surface() -> None:
         # isolated-home root resolver; non-secret, already part of the
         # ACP child env allowlist enumeration.
         "XDG_STATE_HOME",
+        # Login-account name (issue #196): rendered once into the advisory
+        # ssh example the attended login prints. Non-secret, already part of
+        # the ACP child env allowlist enumeration, and never used for a
+        # capability, credential, or permission decision.
+        "USER",
+        "LOGNAME",
     }
     offenders: set[str] = set()
     for source in sorted(PLUGIN_DIR.glob("*.py")):

@@ -1102,7 +1102,7 @@ def test_needed_compaction_still_fires_with_valid_anchor_c2():
 
 
 def test_real_upstream_manifest_config_schema_parses_cleanly():
-    """Core's real ``plugins_manifest`` parser accepts our 20-key ``config_schema``."""
+    """Core's real ``plugins_manifest`` parser accepts our 22-key ``config_schema``."""
     plugins_manifest = pytest.importorskip("hermes_cli.plugins_manifest")
     if not hasattr(plugins_manifest, "parse_manifest_file") or not hasattr(
         plugins_manifest, "validate_config_schema"
@@ -1115,7 +1115,7 @@ def test_real_upstream_manifest_config_schema_parses_cleanly():
     assert manifest is not None
     if not hasattr(manifest, "config_schema"):
         pytest.skip("PluginManifest.config_schema not present in this Hermes release")
-    assert len(manifest.config_schema) == 20
+    assert len(manifest.config_schema) == 22
     assert (
         plugins_manifest.validate_config_schema(
             manifest.key,
@@ -1124,6 +1124,8 @@ def test_real_upstream_manifest_config_schema_parses_cleanly():
                 "thinking_level": "xhigh",
                 "max_idle_warm": 4,
                 "idle_ttl_seconds": 60.0,
+                "parked_disk_resume": True,
+                "parked_resume_ttl_seconds": 86400.0,
                 "trace": True,
             },
         )
@@ -1154,11 +1156,13 @@ def test_real_upstream_plugin_settings_schema_round_trip(monkeypatch, tmp_path):
     try:
         rendered = fields_mod.plugin_settings_fields("model-providers/antigravity-acp", plugin_dir)
         by_key = {item["key"]: item for item in rendered}
-        assert len(by_key) == 20
+        assert len(by_key) == 22
         assert by_key["thinking_level"]["type"] == "enum"
         assert by_key["thinking_level"]["choices"] == ["auto", "low", "medium", "high", "xhigh"]
         assert by_key["trace"]["type"] == "boolean"
         assert by_key["max_idle_warm"]["type"] == "number"
+        assert by_key["parked_disk_resume"]["type"] == "boolean"
+        assert by_key["parked_resume_ttl_seconds"]["type"] == "number"
 
         saved = fields_mod.save_plugin_settings(
             "model-providers/antigravity-acp",
@@ -1167,6 +1171,8 @@ def test_real_upstream_plugin_settings_schema_round_trip(monkeypatch, tmp_path):
                 "thinking_level": "xhigh",
                 "max_idle_warm": 2,
                 "idle_ttl_seconds": 45.5,
+                "parked_disk_resume": False,
+                "parked_resume_ttl_seconds": 1200.0,
                 "warm_max_total": 4,
                 "trace": True,
             },
@@ -1175,6 +1181,8 @@ def test_real_upstream_plugin_settings_schema_round_trip(monkeypatch, tmp_path):
             "thinking_level",
             "max_idle_warm",
             "idle_ttl_seconds",
+            "parked_disk_resume",
+            "parked_resume_ttl_seconds",
             "warm_max_total",
             "trace",
         }
@@ -1192,12 +1200,17 @@ def test_real_upstream_plugin_settings_schema_round_trip(monkeypatch, tmp_path):
         assert reloaded["thinking_level"] == "xhigh"
         assert reloaded["max_idle_warm"] == 2
         assert reloaded["idle_ttl_seconds"] == 45.5
+        assert reloaded["parked_disk_resume"] is False
+        assert reloaded["parked_resume_ttl_seconds"] == 1200.0
         assert reloaded["warm_max_total"] == 4
         assert reloaded["trace"] is True
 
+        usage_store = importlib.import_module(f"{plugin.__name__}.parked.usage_store")
         assert parked_client.thinking_level("low") == "xhigh"
         assert client_mod._desired_thinking_level("low") == ("high", "config")
         assert parked_conv.Registry(lambda k, c: None)._limits() == (45.5, 2)
+        assert usage_store.parked_resume_enabled() is False
+        assert usage_store.parked_resume_ttl_seconds() == 1200.0
         assert client_mod._effective_warm_max_total() == 4
         assert trace_mod.trace_enabled() is True
     finally:

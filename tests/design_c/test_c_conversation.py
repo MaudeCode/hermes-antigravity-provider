@@ -1083,6 +1083,36 @@ def test_await_prefers_cancelled_over_process_exit_error_race(tmp_path):
         conv.close()
 
 
+@pytest.mark.parametrize("window", [0.0, 30.0], ids=["zero-window", "open-window"])
+def test_await_batches_already_queued_calls_and_zero_window_never_blocks(tmp_path, window):
+    from antigravity_acp_mcp.parked_mcp import ParkedCall
+
+    conv = Conversation("k1", lambda *_a: None, collect_window=window, cwd=str(tmp_path))
+    try:
+        gen = conv.gen
+        first, second = ParkedCall("fetch", {"k": "a"}), ParkedCall("fetch", {"k": "b"})
+        conv.events.put((gen, "call", first))
+        conv.events.put((gen, "call", second))
+        if window:
+            # A same-generation non-call event ends the window without waiting on the clock.
+            conv.events.put((gen, "end", types.SimpleNamespace(stop_reason="end_turn")))
+        orig_get = conv.events.get
+        blocking_waits: list[float] = []
+
+        def recording_get(block=True, timeout=None):
+            if block and timeout != 0.2:  # 0.2 is _await's idle poll before the first call arrives
+                blocking_waits.append(timeout)
+            return orig_get(block, timeout)
+
+        conv.events.get = recording_get
+        result = conv._await([SYS, U1], gen, threading.Event())
+        assert result["tool_calls"] == [first, second]
+        if not window:
+            assert blocking_waits == []
+    finally:
+        conv.close()
+
+
 def test_open_interruptibly_prefers_cancelled_when_opener_exits_on_teardown(tmp_path, monkeypatch):
     conv = Conversation("k1", lambda *_a: None, cwd=str(tmp_path))
     try:

@@ -39,6 +39,11 @@ config_schema:
     default: false
     label: "Prefer native agy CLI"
     description: "Start the default ACP server as `agy acp` from Google's native agy CLI (~/.local/bin/agy or PATH) instead of the pinned antigravity-acp-official launcher; without this, `agy acp` is used only when that launcher is not installed. An explicit launcher command always wins. Overridden by HERMES_ANTIGRAVITY_ACP_PREFER_NATIVE_AGY_CLI=1."
+  auto_install_native_agy:
+    type: bool
+    default: true
+    label: "Auto-install native agy CLI"
+    description: "When the default launch wants native `agy acp` (prefer_native_agy_cli is on, or antigravity-acp-official is not installed) and agy is missing, the first turn downloads it into ~/.local/bin/agy from Google's release manifest, SHA-512 verified; agy then updates itself. A failed install falls back to antigravity-acp-official when it is installed. Overridden by HERMES_ANTIGRAVITY_ACP_AUTO_INSTALL_NATIVE_AGY=0/1."
   thinking_level:
     type: str
     default: "auto"

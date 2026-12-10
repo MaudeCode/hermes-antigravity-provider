@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -19,6 +20,19 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from antigravity_acp.registry import VERSION, resolve_distribution
+
+_NATIVE_AGY_INSTALLER = (
+    Path(__file__).resolve().parents[1] / "hermes-plugin" / "antigravity-acp" / "parked" / "native_agy_installer.py"
+)
+
+
+def _download_native_agy() -> Path:
+    """Install Google's native agy CLI into ~/.local/bin from its SHA-512 verified release manifest (HAP-11)."""
+    spec = importlib.util.spec_from_file_location("native_agy_installer", _NATIVE_AGY_INSTALLER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.install_native_agy()
 
 
 def _launcher_name() -> str:
@@ -306,7 +320,7 @@ def install_native_agy(
     prefix: Path | None = None,
     bin_dir: Path | None = None,
 ) -> dict[str, Path]:
-    """Point the managed launcher at the native ``agy acp`` CLI; nothing is downloaded.
+    """Point the managed launcher at the native ``agy acp`` CLI, installing ``agy`` first when it is missing.
 
     The target path is kept unresolved so an ``agy`` self-update that repoints
     its symlink keeps working.  A launcher this installer wrote for the pinned
@@ -315,9 +329,7 @@ def install_native_agy(
     prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
     bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
     launcher = bin_dir / _launcher_name()
-    target = agy if agy is not None else _default_native_agy()
-    if target is None:
-        raise RuntimeError("Native agy CLI not found in ~/.local/bin or PATH; pass --native-agy PATH")
+    target = agy if agy is not None else (_default_native_agy() or _download_native_agy())
     target = Path(os.path.abspath(target.expanduser()))
     if not target.is_file() or not os.access(target, os.X_OK):
         raise RuntimeError(f"Native agy CLI {target} is not an executable file")
@@ -524,7 +536,8 @@ def main() -> int:
         default=None,
         metavar="PATH",
         help="Point the managed launcher at Google's native agy CLI as `agy acp` instead of "
-        "installing the pinned server (PATH defaults to ~/.local/bin/agy, then agy on PATH)",
+        "installing the pinned server (PATH defaults to ~/.local/bin/agy, then agy on PATH; "
+        "when neither exists, agy is downloaded into ~/.local/bin from Google's SHA-512 verified release manifest)",
     )
     args = parser.parse_args()
     try:

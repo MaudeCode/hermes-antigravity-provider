@@ -140,6 +140,7 @@ PUBLIC_PROVIDER_FILES = frozenset(
         "parked/conversation.py",
         "parked/idle_reaper.py",
         "parked/matcher.py",
+        "parked/native_agy_installer.py",
         "parked/parked_mcp.py",
         "parked/permission.py",
         "parked/plugin_config.py",

@@ -129,6 +129,9 @@ def test_parked_engine_env_reads_stay_within_declared_surface() -> None:
         # isolated-home root resolver in the vendored _upstream.py; non-secret,
         # already part of the ACP child env allowlist enumeration.
         "XDG_STATE_HOME",
+        # HAP-11: a test run without a manifest override never auto-installs
+        # native agy from Google's real manifest; non-secret, set by pytest.
+        "PYTEST_CURRENT_TEST",
     }
     offenders: set[str] = set()
     for source in sorted(PLUGIN_DIR.glob("*.py")):
@@ -147,7 +150,7 @@ def test_parked_tree_passes_public_hygiene_scan() -> None:
         for path in sorted(PLUGIN_DIR.rglob("*"))
         if path.is_file() and "__pycache__" not in path.relative_to(PLUGIN_DIR).parts
     ]
-    assert len(files) == 15  # 10 engine modules + idle reaper + usage contract + usage store + plugin config + package marker
+    assert len(files) == 16  # 10 engine modules + idle reaper + usage contract + usage store + plugin config + native agy installer + package marker
     for path in files:
         text = path.read_text(encoding="utf-8")
         assert audit.scan_text(text) == [], f"secret rule triggered in {path.name}"

@@ -68,6 +68,7 @@ EXPECTED_CONFIG_SCHEMA_TYPES = {
     "acp_command": "str",
     "acp_args": "str",
     "prefer_native_agy_cli": "bool",
+    "auto_install_native_agy": "bool",
     "thinking_level": "str",
     "collapse_effort_models": "bool",
     "max_idle_warm": "int",

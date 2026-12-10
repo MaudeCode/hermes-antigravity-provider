@@ -58,6 +58,7 @@ CANONICAL_PROVIDER_FILES = {
     "parked/conversation.py",
     "parked/idle_reaper.py",
     "parked/matcher.py",
+    "parked/native_agy_installer.py",
     "parked/parked_mcp.py",
     "parked/permission.py",
     "parked/plugin_config.py",
@@ -119,7 +120,7 @@ def _personal_ops_tokens():
 def test_canonical_fileset_witness_matches_deployer_contract() -> None:
     deploy = _deploy()
     assert set(deploy.REQUIRED) == CANONICAL_PROVIDER_FILES
-    assert len(deploy.REQUIRED) == 32
+    assert len(deploy.REQUIRED) == 33
 
 
 _PROVIDER_PREFIX = "hermes-plugin/antigravity-acp/"

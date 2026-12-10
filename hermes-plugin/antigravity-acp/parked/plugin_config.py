@@ -694,7 +694,7 @@ def _launcher_path(command: str) -> str | None:
     return _installed_executable(Path.home() / ".local" / "bin" / command) or shutil.which(command)
 
 
-def _launcher_installed(command: str) -> bool:
+def launcher_installed(command: str) -> bool:
     return _launcher_path(command) is not None
 
 
@@ -760,7 +760,22 @@ def resolve_launch(
         return command, list(args)
     extra = configured_args(source_env)
     agy = native_agy_command()
-    prefer = resolve_bool_flag("prefer_native_agy_cli", PREFER_NATIVE_AGY_ENV, source_env=source_env)
-    if agy and (prefer or not _launcher_installed(command)):
+    if agy and _wants_native_agy(command, source_env):
         return agy, [*NATIVE_AGY_ARGS, *extra]
     return command, extra or list(args)
+
+
+def _wants_native_agy(command: str, source_env: Mapping[str, str] | None) -> bool:
+    prefer = resolve_bool_flag("prefer_native_agy_cli", PREFER_NATIVE_AGY_ENV, source_env=source_env)
+    return prefer or not launcher_installed(command)
+
+
+def native_agy_missing(command: str, source_env: Mapping[str, str] | None = None) -> bool:
+    """True when ``resolve_launch`` returned the default launcher ``command`` only because native ``agy``
+    is not installed, though the default launch wants it.  Pure: reads config and the filesystem only."""
+    return (
+        is_default_launcher(command)
+        and not configured_command(source_env)
+        and native_agy_command() is None
+        and _wants_native_agy(command, source_env)
+    )

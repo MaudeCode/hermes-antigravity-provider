@@ -7,6 +7,7 @@ import atexit
 import contextvars
 import hashlib
 import json
+import logging
 import os
 import queue
 import shutil
@@ -17,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from . import native_agy_installer as _native_agy_installer
 from . import plugin_config as _plugin_config
 from ._hermes_seam import _conversation_affinity, _DualModeCompletionCreate, completion_to_stream_chunks
 from ._upstream import (
@@ -31,6 +33,7 @@ from .acp_connection import AcpConnection
 from .conversation import (
     Conversation,
     ConversationClosed,
+    ProviderError,
     Registry,
     default_max_failovers,
 )
@@ -42,8 +45,12 @@ THINKING_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL"  # low|medium|high|xh
 MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"  # issue #116; 0..2 (Conversation clamps), default 1
 INITIALIZE_TIMEOUT_SECONDS = 60.0  # cold agy startup under host load can exceed 30s (matches discover_models)
 INITIALIZE_TIMEOUT_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_INITIALIZE_TIMEOUT_SECONDS"
+AUTO_INSTALL_NATIVE_AGY_ENV = "HERMES_ANTIGRAVITY_ACP_AUTO_INSTALL_NATIVE_AGY"
 _EFFORT_TO_THINKING = {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high",
                        "xhigh": "xhigh", "max": "xhigh", "ultra": "xhigh"}
+
+
+logger = logging.getLogger(__name__)
 
 
 def max_failovers() -> int:
@@ -85,6 +92,43 @@ def _configured_command(source_env: Mapping[str, str] | None = None) -> str:
 def _default_command(source_env: Mapping[str, str] | None = None) -> tuple[str, list[str]]:
     """Launch target without a constructor override (env > config.yaml > default launcher)."""
     return _plugin_config.resolve_launch(_default_official_command(), source_env=source_env)
+
+
+_native_agy_install_failed = False  # a failed auto-install with the pinned launcher to fall back on is not retried
+
+
+def _auto_install_native_agy(source_env: Mapping[str, str]) -> bool:
+    """HAP-11 opt-out; an unconfigured test run (no manifest override) never reaches Google's manifest."""
+    if os.environ.get("PYTEST_CURRENT_TEST") and not (
+        source_env.get(_native_agy_installer.MANIFEST_URL_ENV) or os.environ.get(_native_agy_installer.MANIFEST_URL_ENV)
+    ):
+        return False
+    return _plugin_config.resolve_bool_flag(
+        "auto_install_native_agy", AUTO_INSTALL_NATIVE_AGY_ENV, default=True, source_env=source_env
+    )
+
+
+def _resolve_launch_installing_agy(
+    command: str, args: Sequence[str], *, explicit: bool, source_env: Mapping[str, str]
+) -> tuple[str, list[str]]:
+    """``resolve_launch``, first installing native ``agy`` (HAP-11) when the default launch wants it but it is
+    missing.  A failed install falls back to the pinned launcher when that is installed; otherwise the turn fails."""
+    global _native_agy_install_failed
+    resolved = _plugin_config.resolve_launch(command, args, explicit=explicit, source_env=source_env)
+    if not _plugin_config.native_agy_missing(resolved[0], source_env) or not _auto_install_native_agy(source_env):
+        return resolved
+    fallback = _plugin_config.launcher_installed(resolved[0])
+    if fallback and _native_agy_install_failed:
+        return resolved
+    try:
+        _native_agy_installer.ensure_native_agy_installed(get_hermes_home(), source_env=source_env)
+    except Exception as exc:  # noqa: BLE001 - any install failure falls back or fails the turn
+        if not fallback:
+            raise ProviderError(f"could not install the native agy CLI and {resolved[0]} is not installed: {exc}") from exc
+        _native_agy_install_failed = True
+        logger.warning("could not install the native agy CLI (%s); launching %s instead", exc, resolved[0])
+        return resolved
+    return _plugin_config.resolve_launch(command, args, explicit=explicit, source_env=source_env)
 
 
 NATIVE_AGY_AGENT = "hermes-parked"
@@ -461,7 +505,7 @@ class AntigravityAcpMcpClient:
                                 reasoning_effort: Any = None, **_: Any) -> Any:
         messages = list(messages or [])
         raw_env = _profile_raw_env()
-        command, args = _plugin_config.resolve_launch(
+        command, args = _resolve_launch_installing_agy(
             self._command, self._args, explicit=self._explicit, source_env=raw_env
         )
         raw_env, owner_home, isolated_home, child_env = _capture_turn_env(

@@ -55,6 +55,11 @@ config_schema:
     default: 4
     label: "Parked idle warm child limit"
     description: "Maximum idle Parked-MCP conversations retaining a warm server child process (0 disables idle retention). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM."
+  prewarm_standby_count:
+    type: int
+    default: 1
+    label: "Parked pre-warmed standby children"
+    description: "Initialized Parked-MCP server child processes kept ready so a new conversation skips the cold start (0 disables; never used for multi-account mux launchers). Each counts toward max_idle_warm and expires after idle_ttl_seconds. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_PREWARM_STANDBY_COUNT."
   idle_ttl_seconds:
     type: float
     default: 1800.0

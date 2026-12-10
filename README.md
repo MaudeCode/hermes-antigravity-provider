@@ -182,6 +182,7 @@ Resolution precedence (strict):
 | `thinking_level` | `auto` / `low` / `medium` / `high` / `xhigh` | `"auto"` | `HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL` / `HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL` |
 | `collapse_effort_models` (Parked-MCP only) | `bool` | `true` | `HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS` |
 | `max_idle_warm` | `int` (>=0) | `4` | `HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM` |
+| `prewarm_standby_count` (Parked-MCP only) | `int` (>=0) | `1` | `HERMES_ANTIGRAVITY_ACP_MCP_PREWARM_STANDBY_COUNT` |
 | `idle_ttl_seconds` | `float` (>=0) | `1800.0` | `HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS` |
 | `parked_disk_resume` (Parked-MCP only) | `bool` | `true` | `HERMES_ANTIGRAVITY_ACP_PARKED_DISK_RESUME` |
 | `parked_resume_ttl_seconds` (Parked-MCP only) | `float` (>=0) | `604800.0` | `HERMES_ANTIGRAVITY_ACP_PARKED_RESUME_TTL_SECONDS` |

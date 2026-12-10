@@ -215,6 +215,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
         "      settings:\n"
         "        thinking_level: \"xhigh\"\n"
         "        max_idle_warm: 2\n"
+        "        prewarm_standby_count: 3\n"
         "        idle_ttl_seconds: 45.5\n"
         "        max_sessions_per_conn: 5\n"
         "        step_deadline_seconds: 42.5\n"
@@ -239,6 +240,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     assert parked_client.thinking_level("low") == "xhigh"
     assert client_mod._desired_thinking_level("low") == ("high", "config")
     assert parked_conv.Registry(lambda k, c: None)._limits() == (45.5, 2)
+    assert parked_conv.Registry(lambda k, c: None)._prewarm_standby_count() == 3
     conv = parked_conv.Conversation("k1", lambda k, c: None, cwd=str(tmp_path))
     assert conv._max_sessions_per_conn() == 5
     assert conv.step_deadline == 42.5
@@ -301,6 +303,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL", "medium")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_THINKING_LEVEL", "low")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM", "9")
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_PREWARM_STANDBY_COUNT", "0")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS", "99.0")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN", "7")
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS", "88.0")
@@ -320,6 +323,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     assert parked_client.thinking_level("low") == "medium"
     assert client_mod._desired_thinking_level("high") == ("low", "env")
     assert parked_conv.Registry(lambda k, c: None)._limits() == (99.0, 9)
+    assert parked_conv.Registry(lambda k, c: None)._prewarm_standby_count() == 0
     assert conv._max_sessions_per_conn() == 7
     assert conv.step_deadline == 88.0
     assert conv.collect_window == 0.0
@@ -347,6 +351,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
         "      settings:\n"
         "        thinking_level: \"bogus\"\n"
         "        max_idle_warm: true\n"
+        "        prewarm_standby_count: -1\n"
         "        idle_ttl_seconds: .nan\n"
         "        max_sessions_per_conn: 1.5\n"
         "        step_deadline_seconds: 0.5\n"
@@ -369,6 +374,7 @@ def test_all_settings_type_range_and_precedence_guards(monkeypatch, tmp_path) ->
     assert parked_client.thinking_level("medium") == "medium"
     assert client_mod._desired_thinking_level("medium") == ("medium", "reasoning_effort")
     assert parked_conv.Registry(lambda k, c: None)._limits() == (1800.0, 4)
+    assert parked_conv.Registry(lambda k, c: None)._prewarm_standby_count() == 1
     assert conv._max_sessions_per_conn() == 3
     assert conv.step_deadline == 300.0
     assert conv.collect_window == 0.05

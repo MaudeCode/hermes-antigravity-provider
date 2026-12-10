@@ -210,6 +210,7 @@ def _registry(
                 env_source=source_env,
                 resume_store_path=resume_store,
                 resume_scope=resume_scope,
+                prewarm_enabled=not _acp_launch_is_mux(command, args),
             )
         else:
             pair = _registry_env_states.get(key)

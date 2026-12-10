@@ -71,6 +71,7 @@ EXPECTED_CONFIG_SCHEMA_TYPES = {
     "thinking_level": "str",
     "collapse_effort_models": "bool",
     "max_idle_warm": "int",
+    "prewarm_standby_count": "int",
     "idle_ttl_seconds": "float",
     "parked_disk_resume": "bool",
     "parked_resume_ttl_seconds": "float",

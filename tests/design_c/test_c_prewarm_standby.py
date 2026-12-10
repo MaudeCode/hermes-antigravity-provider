@@ -120,13 +120,25 @@ def test_close_all_closes_standby_children_and_removes_their_cwds(spawns, tmp_pa
     assert len(spawns) == 1  # a closed registry never pre-warms again
 
 
-def test_idle_reaper_replaces_an_expired_standby(spawns, tmp_path):
+def test_idle_reaper_drains_an_idle_registry_to_zero_children_until_traffic_returns(spawns, tmp_path):
     reg = _registry(tmp_path)
-    _drain(reg)
-    expired = reg._standby[0]
-    expired.created_at -= reg._limits()[0]
-    reg._reap_from_timer()
-    _drain(reg)
-    assert expired.conn.closed and not os.path.exists(expired.cwd)
-    assert [background for background, _ in spawns] == [True, True]  # replaced in the background
-    assert [s.conn for s in reg._standby] == [spawns[1][1]]  # so the first chat after an idle spell starts warm
+    try:
+        _drain(reg)
+        conv = reg.get("chat")
+        conv._connection()  # adopts the standby; a replacement warms in the background
+        reg.note_idle(conv)
+        _drain(reg)
+        ttl = reg._limits()[0]
+        conv.last_used -= ttl  # both the idle chat and its standby are now one idle TTL old
+        reg._standby[0].created_at -= ttl
+        spawned = len(spawns)
+        assert reg._reap_from_timer() is None  # nothing left to expire, so the timer does not re-arm
+        _drain(reg)
+        assert len(spawns) == spawned  # no replacement standby for a registry nobody is using
+        assert not reg._standby and not reg._conversations
+        assert conv.closed and all(c.closed for _, c in spawns)
+        reg.get("next-chat")._connection()  # the next turn spawns cold and resumes pre-warming
+        _drain(reg)
+        assert [background for background, _ in spawns[spawned:]] == [False, True]
+    finally:
+        reg.close_all()

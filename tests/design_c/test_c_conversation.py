@@ -20,6 +20,7 @@ from antigravity_acp_mcp.conversation import (
     GUARD_TEXT,
     CancelledByUser,
     Conversation,
+    ConversationClosed,
     ProviderError,
     RateLimited,
     Registry,
@@ -1917,5 +1918,56 @@ def test_registry_close_all_cancels_armed_background_timer(tmp_path):
         assert not reaper.is_armed
         timer.join(timeout=10.0)
         assert not timer.is_alive()
+    finally:
+        reg.close_all()
+
+
+def test_registry_idle_eviction_is_atomic_with_begin(tmp_path, monkeypatch):
+    """Eviction and begin() coordinate under conv.lock so a live turn is never killed by a sweep."""
+    behaviour = json.dumps({"script": [[{"text": "one"}], [{"text": "two"}]], "log": str(tmp_path / "a.log"), "new_delay": 0})
+
+    def spawn(key: str, cwd: str):
+        conn = AcpConnection(sys.executable, [FAKE, behaviour], cwd)
+        conn.start()
+        conn.initialize()
+        return conn
+
+    reg = Registry(spawn, idle_ttl=1800.0)
+    try:
+        # Case 1: sweep claims eviction before begin() acquires conv.lock (pausing right before _close_reaped).
+        conv = reg.get("k-evict")
+        assert conv.run([SYS, U1], [], "m")["text"] == "one"
+        conv.last_used = -10_000.0
+        gen_before = conv.gen
+
+        real_close_reaped = reg._close_reaped
+        begin_outcome: dict[str, object] = {}
+
+        def _paused_close_reaped(reaped, ttl, cap):
+            # Reproduces a request holding a previously returned conv calling begin() mid-sweep.
+            try:
+                conv.begin([SYS, U1, {"role": "assistant", "content": "one"}, {"role": "user", "content": "next"}], [], "m")
+                begin_outcome["started"] = True
+            except ConversationClosed as exc:
+                begin_outcome["exc"] = exc
+                begin_outcome["live_at_refusal"] = conv.live
+                begin_outcome["gen_at_refusal"] = conv.gen
+            real_close_reaped(reaped, ttl, cap)
+
+        monkeypatch.setattr(reg, "_close_reaped", _paused_close_reaped)
+        reg.reap_idle()
+        assert isinstance(begin_outcome.get("exc"), ConversationClosed)
+        assert begin_outcome.get("live_at_refusal") is False
+        assert begin_outcome.get("gen_at_refusal") == gen_before
+        assert conv.closed and "k-evict" not in reg._conversations
+
+        # Case 2: begin() claims the turn first; a concurrent sweep must preserve the live conversation.
+        monkeypatch.setattr(reg, "_close_reaped", real_close_reaped)
+        conv2 = reg.get("k-live-win")
+        handle = conv2.begin([SYS, U1], [], "m")
+        conv2.last_used = -10_000.0
+        reg.reap_idle()
+        assert not conv2.closed and "k-live-win" in reg._conversations
+        assert conv2.finish(handle)["text"] == "two"
     finally:
         reg.close_all()

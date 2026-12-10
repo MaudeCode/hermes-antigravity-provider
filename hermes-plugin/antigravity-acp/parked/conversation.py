@@ -281,6 +281,10 @@ class StepTimeout(ProviderError):
     """No ACP activity for a whole model step."""
 
 
+class ConversationClosed(ProviderError):
+    """Conversation was closed or idle-evicted before a turn could claim it."""
+
+
 def _normalize_schema_types(node: Any) -> Any:
     """Rewrite JSON-Schema ``type`` arrays into shapes agy's Go parser accepts.
 
@@ -1469,6 +1473,7 @@ class Conversation:
         self.last_activity = time.monotonic()
         self.last_used = time.monotonic()
         self.closed = False
+        self._reaped_idle = False
 
     def _is_detached_or_auxiliary(self) -> bool:
         key = self.key or ""
@@ -1513,6 +1518,29 @@ class Conversation:
             notify = settled or self.closed
         if notify and self._on_idle is not None:
             self._on_idle(self)
+
+    def try_begin_idle_reap(
+        self,
+        *,
+        now: float | None = None,
+        ttl: float | None = None,
+        require_conn: bool = False,
+    ) -> bool:
+        """Atomically claim this conversation for idle eviction under ``self.lock``.
+
+        Coordinates eviction with ``begin()`` so a turn cannot start on an evicted
+        instance and a live turn can never be closed by a concurrent sweep.
+        """
+        with self.lock:
+            if self.view.live or self.closed:
+                return False
+            if now is not None and ttl is not None and now - self.last_used <= ttl:
+                return False
+            if require_conn and self.conn is None:
+                return False
+            self.closed = True
+            self._reaped_idle = True
+            return True
 
     # ---- public ---------------------------------------------------------------------------------------------
 
@@ -1594,6 +1622,8 @@ class Conversation:
         invalidate_ckpt = False
         pending_usage: list[tuple[dict[str, Any], str, str, str, int]] = []
         with self.lock:
+            if self.closed:
+                raise ConversationClosed("Antigravity conversation closed")
             decision = classify(messages, self.view, tools)
             why = ""
             if (
@@ -2776,11 +2806,12 @@ class Registry:
         exclude_key: str | None = None,
         enforce_cap: bool = True,
     ) -> list[Conversation]:
-        idle = [
-            k for k, c in self._conversations.items()
-            if k != exclude_key and not c.live and not c.closed and now - c.last_used > ttl
-        ]
-        reaped = [self._conversations.pop(k) for k in idle]
+        reaped: list[Conversation] = []
+        for k, c in list(self._conversations.items()):
+            if k == exclude_key:
+                continue
+            if c.try_begin_idle_reap(now=now, ttl=ttl):
+                reaped.append(self._conversations.pop(k))
         if enforce_cap:
             warm_idle = sorted(
                 (
@@ -2790,8 +2821,14 @@ class Registry:
                 ),
             )
             # At most ``cap`` idle warm children besides the excluded conversation (if any).
-            for _, k in warm_idle[:max(0, len(warm_idle) - cap)]:
-                reaped.append(self._conversations.pop(k))
+            excess = max(0, len(warm_idle) - cap)
+            for _, k in warm_idle:
+                if excess <= 0:
+                    break
+                c = self._conversations.get(k)
+                if c is not None and c.try_begin_idle_reap(require_conn=True):
+                    reaped.append(self._conversations.pop(k))
+                    excess -= 1
         return reaped
 
     def _next_reap_deadline_locked(
@@ -2894,8 +2931,9 @@ class Registry:
             else:
                 if self._env_source is not None:
                     conv._env_source = dict(self._env_source)
-                if not conv.live:
-                    conv.last_used = now
+                with conv.lock:
+                    if not conv.view.live:
+                        conv.last_used = now
             next_deadline = self._next_reap_deadline_locked(
                 ttl, exclude_key=key if (conv.conn is None or ttl <= 0.0) else None
             )

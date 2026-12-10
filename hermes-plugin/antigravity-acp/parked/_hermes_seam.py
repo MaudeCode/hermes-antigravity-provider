@@ -18,6 +18,9 @@ Extracted with an AST copy (bodies verbatim); only the imports below were added.
 Lockstep deviation log: auxiliary call isolation (``get_auxiliary_call_task`` and the
 ``auxiliary:<task>`` suffix in ``_runtime_conversation_identity``) applied in lockstep with
 ``hermes_compat.py`` and ``client.py``.
+
+HAP-3 deviation: ``_AsyncCompatibleCompletion._await_result`` returns a stream result that is already
+async-iterable (the parked engine's live ``LiveStreamChunks``) as is, instead of draining it first.
 """
 
 from __future__ import annotations
@@ -353,6 +356,8 @@ class _AsyncCompatibleCompletion:
 
     async def _await_result(self) -> Any:
         result = await asyncio.to_thread(self._resolve)
+        if self._stream and hasattr(result, "__aiter__"):
+            return result
         if self._stream and isinstance(result, list):
             async def iterate_chunks():
                 for chunk in result:

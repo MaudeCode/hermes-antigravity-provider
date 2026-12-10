@@ -7,6 +7,7 @@ import collections
 import logging
 import queue
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -169,6 +170,28 @@ def _reported_session_model(new_result: dict[str, Any]) -> str:
     return ""
 
 
+_STREAMED_UPDATES = frozenset({"agent_message_chunk", "agent_thought_chunk"})
+
+
+def _attach(conn: AcpConnection, session: AcpSession, gate: PermissionGate,
+            on_wake: Callable[[], None] | None) -> None:
+    """Route the session's updates: usage frames to the usage ledger, the rest to ``session.updates``.
+
+    ``on_wake`` fires after each queued text/thought chunk so a waiting turn streams it at once (HAP-3).
+    """
+
+    def on_update(update: dict[str, Any]) -> None:
+        gate.observe_update(update)
+        if update.get("sessionUpdate") == "usage_update":
+            session.record_usage_update(update)
+            return
+        session.updates.put(update)
+        if on_wake is not None and update.get("sessionUpdate") in _STREAMED_UPDATES:
+            on_wake()
+
+    conn.attach_session(session.session_id, on_update, gate.decide)
+
+
 def new_session(
     conn: AcpConnection,
     *,
@@ -176,6 +199,7 @@ def new_session(
     gate: PermissionGate,
     model: str | None = None,
     thinking: str | None = None,
+    on_wake: Callable[[], None] | None = None,
 ) -> AcpSession:
     # Never log these params: mcp_server carries the bearer (L1).
     result = conn.request(
@@ -193,14 +217,7 @@ def new_session(
     session.surface = {"models": result.get("models") or {},
                        "configOptions": result.get("configOptions") or []}
 
-    def on_update(update: dict[str, Any]) -> None:
-        gate.observe_update(update)
-        if update.get("sessionUpdate") == "usage_update":
-            session.record_usage_update(update)
-            return
-        session.updates.put(update)
-
-    conn.attach_session(session.session_id, on_update, gate.decide)
+    _attach(conn, session, gate, on_wake)
     picked = ""
     if model or thinking:
         while True:
@@ -225,6 +242,7 @@ def resume_session(
     thinking: str | None = None,
     switch_model_if_needed: bool = False,
     previous_effective_model: str = "",
+    on_wake: Callable[[], None] | None = None,
 ) -> AcpSession:
     """Re-attach an existing persisted ACP session to a fresh ParkedMcpServer via ``session/resume``.
 
@@ -259,14 +277,7 @@ def resume_session(
     session.surface = {"models": res.get("models") or {},
                        "configOptions": res.get("configOptions") or []}
 
-    def on_update(update: dict[str, Any]) -> None:
-        gate.observe_update(update)
-        if update.get("sessionUpdate") == "usage_update":
-            session.record_usage_update(update)
-            return
-        session.updates.put(update)
-
-    conn.attach_session(session.session_id, on_update, gate.decide)
+    _attach(conn, session, gate, on_wake)
     picked = ""
     reported_model = _reported_session_model(res)
     if (model or thinking) and (

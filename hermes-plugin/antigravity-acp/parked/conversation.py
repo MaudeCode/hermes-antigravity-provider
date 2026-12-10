@@ -36,8 +36,9 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -93,6 +94,7 @@ STEP_DEADLINE_SECONDS = 300.0  # per model step (no ACP activity); covers long x
 COLLECT_WINDOW_SECONDS = 0.05  # gather near-simultaneous tools/call into one tool_calls (agy is sequential: S1b)
 IDLE_TTL_SECONDS = 1800.0  # an idle conversation's warm agy child is reaped after this
 MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a warm agy child (LRU beyond it)
+PREWARM_STANDBY_COUNT = 1  # initialized agy children kept ready for brand-new conversations (count toward the cap)
 # agy_acp_server 1.5.2 spawns a localharness_external (~180 MiB) per session/new and session/close does not reap it.
 # Recycling the warm child after a few session opens bounds RSS while normal continue/resume_held stays on 1 child.
 MAX_SESSIONS_PER_CONN = 3
@@ -101,6 +103,7 @@ STEP_DEADLINE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS"
 IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
 COLLECT_WINDOW_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
+PREWARM_STANDBY_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_PREWARM_STANDBY_COUNT"
 MAX_SESSIONS_PER_CONN_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
 MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"
 OPEN_LOCK_FILE_ENV = "HERMES_ANTIGRAVITY_ACP_OPEN_LOCK_FILE"
@@ -1396,9 +1399,11 @@ class Conversation:
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
                  resume_scope: str = "",
-                 on_idle: Callable[[Conversation], None] | None = None):
+                 on_idle: Callable[[Conversation], None] | None = None,
+                 claim_standby: Callable[[], tuple[AcpConnection, str] | None] | None = None):
         self.key = key
         self._on_idle = on_idle
+        self._claim_standby = claim_standby  # Registry's pre-warmed (conn, cwd), adopted instead of a cold spawn
         self._env_source = dict(env_source) if env_source is not None else None
         self._resume_store_path = resume_store_path
         self._resume_scope = str(resume_scope or "").strip()
@@ -2215,6 +2220,25 @@ class Conversation:
                         self.conn = None
                         self._conn_sessions = 0
                 conn.close()
+            # HAP-4: adopt the registry's pre-warmed child (and its own dedicated cwd) instead of
+            # paying the cold spawn + initialize. Only a conversation that owns its cwd may move.
+            standby = self._claim_standby() if self._owns_cwd and self._claim_standby is not None else None
+            if standby is not None:
+                conn, standby_cwd = standby
+                with self.lock:
+                    adopted = not self.closed
+                    if adopted:
+                        unused_cwd, self.cwd = self.cwd, standby_cwd
+                        self.conn = conn
+                        self._conn_model = req_model  # pre-warm never runs for mux launches, the only model-bound env
+                        self._conn_sessions = 0
+                if adopted:
+                    if unused_cwd != standby_cwd:
+                        shutil.rmtree(unused_cwd, ignore_errors=True)
+                    return conn
+                conn.close()
+                shutil.rmtree(standby_cwd, ignore_errors=True)
+                raise CancelledByUser("conversation closed while adopting a pre-warmed Antigravity child")
             # Issue #170: the dedicated cwd can be removed while no turn is running (a host
             # scratch pruner used to delete the entry and SIGTERM the child rooted in it).
             # Recreate it before spawning so the turn self-heals instead of failing every
@@ -2775,6 +2799,18 @@ class Conversation:
             raise self._fail(gen, "error", ProviderError(detail))
 
 
+@dataclass
+class _Standby:
+    """A pre-warmed agy child: ``start()`` + ``initialize()`` only, never ``session/new`` (HAP-4)."""
+
+    conn: AcpConnection
+    cwd: str
+    created_at: float
+
+    def stale(self, now: float, ttl: float) -> bool:
+        return self.conn.exited or now - self.created_at >= ttl
+
+
 class Registry:
     """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped.
 
@@ -2784,13 +2820,19 @@ class Registry:
     therefore reaped after the TTL (both proactively on a background daemon timer and on ``get()``) and,
     beyond ``max_idle_warm`` children, least-recently-used first. A conversation in the middle of a turn
     (``live``: a step running or tool calls handed to Hermes) is never reaped.
+
+    With ``prewarm_enabled`` (HAP-4) the registry also keeps up to ``prewarm_standby_count`` initialized
+    children with no session yet, so a brand-new conversation adopts one instead of paying the cold spawn.
+    Standby children count toward ``max_idle_warm`` and expire after the idle TTL. Mux launches never
+    pre-warm: their children bind the conversation's affinity and model at spawn time.
     """
 
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
                  max_idle_warm: int | None = None, max_failovers: int | None = None,
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
-                 resume_scope: str = ""):
+                 resume_scope: str = "",
+                 prewarm_enabled: bool = False):
         self._spawn = spawn
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
@@ -2801,6 +2843,11 @@ class Registry:
         self._lock = threading.Lock()
         self._conversations: dict[str, Conversation] = {}
         self._reaper = IdleReaper(self._reap_from_timer, name="acp-parked-reaper")
+        self._prewarm_enabled = prewarm_enabled
+        self._standby: deque[_Standby] = deque()
+        self._prewarm_thread: threading.Thread | None = None
+        self._closed = False
+        self.schedule_prewarm()
 
     def _limits(self) -> tuple[float, int]:
         ttl = self._idle_ttl if self._idle_ttl is not None else _plugin_config.resolve_float(
@@ -2808,6 +2855,18 @@ class Registry:
         cap = self._max_idle_warm if self._max_idle_warm is not None else _plugin_config.resolve_int(
             "max_idle_warm", MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0, source_env=self._env_source)
         return ttl, max(0, cap)
+
+    def _prewarm_standby_count(self) -> int:
+        return _plugin_config.resolve_int("prewarm_standby_count", PREWARM_STANDBY_ENV, PREWARM_STANDBY_COUNT,
+                                          minimum=0, source_env=self._env_source)
+
+    def _standby_target(self) -> int:
+        if not self._prewarm_enabled:
+            return 0
+        ttl, cap = self._limits()
+        if ttl <= 0.0:  # a standby would expire the moment it is ready
+            return 0
+        return min(self._prewarm_standby_count(), cap)
 
     def _collect_reapable_locked(
         self,
@@ -2817,14 +2876,20 @@ class Registry:
         *,
         exclude_key: str | None = None,
         enforce_cap: bool = True,
-    ) -> list[Conversation]:
+    ) -> tuple[list[Conversation], list[_Standby]]:
         reaped: list[Conversation] = []
+        stale = [s for s in self._standby if s.stale(now, ttl)]
+        for s in stale:
+            self._standby.remove(s)
+        while len(self._standby) > cap:
+            stale.append(self._standby.popleft())
         for k, c in list(self._conversations.items()):
             if k == exclude_key:
                 continue
             if c.try_begin_idle_reap(now=now, ttl=ttl):
                 reaped.append(self._conversations.pop(k))
         if enforce_cap:
+            cap -= len(self._standby)  # standby children hold idle warm slots too
             warm_idle = sorted(
                 (
                     (c.last_used, k)
@@ -2841,7 +2906,7 @@ class Registry:
                 if c is not None and c.try_begin_idle_reap(require_conn=True):
                     reaped.append(self._conversations.pop(k))
                     excess -= 1
-        return reaped
+        return reaped, stale
 
     def _next_reap_deadline_locked(
         self,
@@ -2856,6 +2921,10 @@ class Registry:
             deadline = c.last_used + ttl
             if earliest is None or deadline < earliest:
                 earliest = deadline
+        for s in self._standby:
+            deadline = s.created_at + ttl
+            if earliest is None or deadline < earliest:
+                earliest = deadline
         return earliest
 
     def _sync_reaper_locked(self, next_deadline: float | None) -> None:
@@ -2863,6 +2932,12 @@ class Registry:
             self._reaper.cancel()
         else:
             self._reaper.arm_at(next_deadline)
+
+    @staticmethod
+    def _discard_standby(standby: list[_Standby]) -> None:
+        for s in standby:
+            s.conn.close()
+            shutil.rmtree(s.cwd, ignore_errors=True)
 
     def _close_reaped(self, reaped: list[Conversation], ttl: float, cap: int) -> None:
         if not reaped:
@@ -2892,18 +2967,21 @@ class Registry:
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
-            reaped = self._collect_reapable_locked(
+            reaped, stale = self._collect_reapable_locked(
                 now, ttl, cap, exclude_key=exclude_key, enforce_cap=enforce_cap
             )
             next_deadline = self._next_reap_deadline_locked(ttl, exclude_key=exclude_key)
             if sync_reaper:
                 self._sync_reaper_locked(next_deadline)
+        self._discard_standby(stale)
         self._close_reaped(reaped, ttl, cap)
         return next_deadline
 
     def _reap_from_timer(self) -> float | None:
         _, cap = self._limits()
-        return self.reap_idle(enforce_cap=(cap == 0), sync_reaper=False)
+        next_deadline = self.reap_idle(enforce_cap=(cap == 0), sync_reaper=False)
+        self.schedule_prewarm()  # replace a standby that just expired, or the next new chat after idle starts cold
+        return next_deadline
 
     def note_idle(self, conv: Conversation) -> None:
         """Notify the registry that a tracked conversation settled back to idle or closed."""
@@ -2912,14 +2990,81 @@ class Registry:
                 return
         _, cap = self._limits()
         self.reap_idle(enforce_cap=(cap == 0))
+        self.schedule_prewarm()
+
+    def claim_standby(self) -> tuple[AcpConnection, str] | None:
+        """Hand a live, unexpired pre-warmed ``(conn, cwd)`` to a conversation about to spawn, or ``None``."""
+        ttl, _ = self._limits()
+        now = time.monotonic()
+        stale: list[_Standby] = []
+        claimed: _Standby | None = None
+        with self._lock:
+            while self._standby and claimed is None:
+                s = self._standby.popleft()
+                if s.stale(now, ttl):
+                    stale.append(s)
+                else:
+                    claimed = s
+        self._discard_standby(stale)
+        self.schedule_prewarm()
+        return None if claimed is None else (claimed.conn, claimed.cwd)
+
+    def schedule_prewarm(self) -> None:
+        """Start the pre-warm worker unless one is running or the standby pool is already full."""
+        target = self._standby_target()
+        with self._lock:
+            if self._closed or self._prewarm_thread is not None or len(self._standby) >= target:
+                return
+            self._prewarm_thread = threading.Thread(target=self._prewarm_loop, name="acp-parked-prewarm",
+                                                    daemon=True)
+            self._prewarm_thread.start()
+
+    def _prewarm_loop(self) -> None:
+        while True:
+            target = self._standby_target()
+            with self._lock:
+                if self._closed or len(self._standby) >= target:
+                    self._prewarm_thread = None
+                    return
+            conn: AcpConnection | None = None
+            cwd = ""
+            try:
+                cwd = _make_acp_cwd()
+                # Same serialization as a turn's spawn + session/new, so pre-warming never races an open.
+                with _acp_open_guard():
+                    with self._lock:
+                        closed = self._closed
+                    if not closed:
+                        conn = self._spawn("", cwd)
+            except Exception as exc:  # the next turn simply spawns cold; the next trigger retries
+                logger.warning("acp-mcp: standby pre-warm failed: %s: %s", type(exc).__name__, exc)
+                if cwd:
+                    shutil.rmtree(cwd, ignore_errors=True)
+                with self._lock:
+                    self._prewarm_thread = None
+                return
+            with self._lock:
+                kept = conn is not None and not self._closed
+                if kept:
+                    self._standby.append(_Standby(conn, cwd, time.monotonic()))
+            if not kept:
+                if conn is not None:
+                    conn.close()
+                shutil.rmtree(cwd, ignore_errors=True)
+                continue
+            self.reap_idle()  # the new standby holds an idle warm slot: trim LRU conversations, arm its expiry
+
+    def _conversation(self, key: str, **kwargs: Any) -> Conversation:
+        return Conversation(key, self._spawn, max_failovers=self._max_failovers, claim_standby=self.claim_standby,
+                            **kwargs)
 
     def get(self, key: str) -> Conversation:
         if not key:
-            return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
+            return self.guest()
         now = time.monotonic()
         ttl, cap = self._limits()
         with self._lock:
-            reaped = self._collect_reapable_locked(
+            reaped, stale = self._collect_reapable_locked(
                 now, ttl, cap, exclude_key=key, enforce_cap=True
             )
             conv = self._conversations.get(key)
@@ -2927,19 +3072,14 @@ class Registry:
                 # A cancelled conversation is terminal: its warm child is already
                 # reaped; the next turn gets a fresh one carrying the same fence so
                 # the rendered replay prefix stays byte-identical across the stop.
-                conv = Conversation(key, self._spawn, fence=conv.fence,
-                                  max_failovers=self._max_failovers, env_source=self._env_source,
-                                  resume_store_path=self._resume_store_path,
-                                  resume_scope=self._resume_scope,
-                                  on_idle=self.note_idle)
+                conv = self._conversation(key, fence=conv.fence, env_source=self._env_source,
+                                          resume_store_path=self._resume_store_path,
+                                          resume_scope=self._resume_scope, on_idle=self.note_idle)
                 self._conversations[key] = conv
             elif conv is None:
-                conv = self._conversations[key] = Conversation(key, self._spawn,
-                                                            max_failovers=self._max_failovers,
-                                                            env_source=self._env_source,
-                                                            resume_store_path=self._resume_store_path,
-                                                            resume_scope=self._resume_scope,
-                                                            on_idle=self.note_idle)
+                conv = self._conversations[key] = self._conversation(
+                    key, env_source=self._env_source, resume_store_path=self._resume_store_path,
+                    resume_scope=self._resume_scope, on_idle=self.note_idle)
             else:
                 if self._env_source is not None:
                     conv._env_source = dict(self._env_source)
@@ -2950,15 +3090,25 @@ class Registry:
                 ttl, exclude_key=key if (conv.conn is None or ttl <= 0.0) else None
             )
             self._sync_reaper_locked(next_deadline)
+        self._discard_standby(stale)
         self._close_reaped(reaped, ttl, cap)
         return conv
 
     def guest(self) -> Conversation:
-        return Conversation("", self._spawn, stateless=True, max_failovers=self._max_failovers)
+        return self._conversation("", stateless=True)
 
     def close_all(self) -> None:
         with self._lock:
+            self._closed = True  # no further pre-warming; an in-flight warm-up closes what it spawns
             self._reaper.cancel()
             convs, self._conversations = list(self._conversations.values()), {}
+            standby = list(self._standby)
+            self._standby.clear()
+            prewarm = self._prewarm_thread
         for conv in convs:
             conv.close()
+        self._discard_standby(standby)
+        if prewarm is not None and prewarm is not threading.current_thread():
+            # ponytail: bounded so exit never hangs on a stuck spawn; a warm-up still running past it is
+            # torn down by the spawn's own initialize timeout and closed by the loop once it returns.
+            prewarm.join(timeout=5.0)

@@ -1183,13 +1183,20 @@ def test_open_interruptibly_surfaces_opener_failure_and_still_honours_supersessi
     from antigravity_acp_mcp.acp_connection import AcpRpcError
 
     blocked = threading.Event()  # the opener thread is parked inside the gated step
-    polled = threading.Event()  # the create thread polled the opener again after it parked
+    checked = threading.Event()  # a whole poll ran while it was parked, so the gen check after it has run
+    polled = threading.Event()  # the create thread came back for another poll: release the opener
     real_join = threading.Thread.join
 
     def join(self, timeout=None):
-        if blocked.is_set() and self.name.startswith("acp-open-"):
+        if not self.name.startswith("acp-open-"):
+            return real_join(self, timeout)
+        if checked.is_set():
             polled.set()
-        return real_join(self, timeout)
+        parked_at_entry = blocked.is_set()
+        result = real_join(self, timeout)
+        if parked_at_entry:
+            checked.set()
+        return result
 
     def park():
         blocked.set()

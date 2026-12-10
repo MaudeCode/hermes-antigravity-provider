@@ -31,7 +31,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Install Python test tools
-        run: python -m pip install --disable-pip-version-check pytest==9.1.1 pytest-asyncio==1.4.0 pytest-xdist==3.6.1 ruff==0.15.10
+        run: python -m pip install --disable-pip-version-check pytest==9.1.1 pytest-asyncio==1.4.0 pytest-xdist==3.6.1 pytest-timeout==2.4.0 ruff==0.15.10
       - name: Lint Python sources
         run: ruff check scripts hermes-plugin tests
       - name: Audit repository hygiene

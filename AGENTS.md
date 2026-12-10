@@ -16,5 +16,5 @@ only what is local to this repository. A change to a shared rule goes to that pa
 - `pnpm exec maudecode-ci rules --config .github/test-rules.json`
 - `uv run --python 3.12 --with pytest==9.1.1 --with pytest-asyncio==1.4.0 --with ruff==0.15.10 ruff check scripts hermes-plugin tests`
 - `python3 scripts/audit_public_tree.py`
-- `uv run --python 3.12 --with pytest==9.1.1 --with pytest-asyncio==1.4.0 pytest -q tests --ignore=tests/test_upstream_hermes_runtime_contracts.py` (on macOS, also `--ignore=tests/test_issue25_cgroup_containment_seam.py`)
+- `uv run --python 3.12 --with pytest==9.1.1 --with pytest-asyncio==1.4.0 --with pytest-timeout==2.4.0 pytest -q tests --ignore=tests/test_upstream_hermes_runtime_contracts.py` (on macOS, also `--ignore=tests/test_issue25_cgroup_containment_seam.py`)
 - `git config core.hooksPath .githooks` turns on the pre-push hook.

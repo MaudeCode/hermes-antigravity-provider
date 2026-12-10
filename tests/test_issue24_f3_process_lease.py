@@ -435,7 +435,7 @@ def test_mux_bind_takes_lease_and_sigkill_lands_in_grace(lanes, tmp_path):
         proc.stdin.flush()
         replies = {}
         for _ in range(2):
-            msg = json.loads(proc.stdout.readline())
+            msg = _read_reply(proc)
             replies[msg["id"]] = msg
         assert "error" not in replies[2]
         assert mux._lane_lease_state(str(a), "lane-alpha", now=time.time()) == "live"
@@ -455,6 +455,7 @@ def test_mux_bind_takes_lease_and_sigkill_lands_in_grace(lanes, tmp_path):
     finally:
         if proc.poll() is None:
             proc.kill()
+            proc.wait(timeout=10)
 
 
 def _read_reply(proc, timeout: float = 20.0) -> dict:
@@ -607,7 +608,7 @@ def test_mux_heartbeat_touches_lease_on_turn_completion(lanes, tmp_path):
     try:
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n")
         proc.stdin.flush()
-        json.loads(proc.stdout.readline())
+        _read_reply(proc)
         lease_path = mux._lane_lease_path(str(a), "lane-alpha")
         # Age the heartbeat while the lease stays held, then complete a turn.
         aged = time.time() - 300
@@ -620,11 +621,12 @@ def test_mux_heartbeat_touches_lease_on_turn_completion(lanes, tmp_path):
                                      "method": "session/prompt",
                                      "params": {"sessionId": "x", "prompt": []}}) + "\n")
         proc.stdin.flush()
-        reply = json.loads(proc.stdout.readline())
+        reply = _read_reply(proc)
         assert reply["id"] == 7
         assert _lease_at(a, "lane-alpha") > aged
     finally:
-        proc.kill()
+        if proc.poll() is None:
+            proc.kill()
         proc.wait(timeout=10)
 
 
@@ -636,13 +638,18 @@ def test_mux_graceful_exit_releases_lease_into_grace(lanes, tmp_path):
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         env=env, bufsize=1,
     )
-    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n")
-    proc.stdin.flush()
-    json.loads(proc.stdout.readline())
-    assert mux._lane_lease_state(str(a), "lane-alpha", now=time.time()) == "live"
-    proc.stdin.close()  # EOF: graceful teardown path
-    proc.wait(timeout=15)
-    assert mux._lane_lease_state(str(a), "lane-alpha", now=time.time()) == "grace"
+    try:
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}) + "\n")
+        proc.stdin.flush()
+        _read_reply(proc)
+        assert mux._lane_lease_state(str(a), "lane-alpha", now=time.time()) == "live"
+        proc.stdin.close()  # EOF: graceful teardown path
+        proc.wait(timeout=15)
+        assert mux._lane_lease_state(str(a), "lane-alpha", now=time.time()) == "grace"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
 
 
 # ---------------------------------------------------------------------------
@@ -726,7 +733,7 @@ def test_b1_surviving_vendor_child_keeps_lease_live_after_mux_sigkill(
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1,
                                      "method": "initialize"}) + "\n")
         proc.stdin.flush()
-        reply = json.loads(proc.stdout.readline())
+        reply = _read_reply(proc)
         # The child must have received the lease fd (same open file
         # description), or the lock cannot cover it after mux death.
         assert reply["result"]["leaseInherited"] is True
@@ -961,7 +968,7 @@ def test_b5_grandchild_does_not_inherit_lease_fd(lanes, tmp_path):
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1,
                                      "method": "initialize"}) + "\n")
         proc.stdin.flush()
-        json.loads(proc.stdout.readline())  # wrapper replies
+        _read_reply(proc)  # wrapper replies
         # The grandchild (spawned with close_fds=True) reports whether it
         # inherited the lease fd.  It must NOT have it.
         deadline = time.time() + 15

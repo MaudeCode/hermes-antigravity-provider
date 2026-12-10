@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -134,7 +135,7 @@ def _write_launcher(
     target: Path,
     default_args: tuple[str, ...],
     prior_targets: tuple[Path, ...] = (),
-    owned_bodies: frozenset[str] = frozenset(),
+    is_owned: Callable[[str], bool] = lambda _existing: False,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     content, legacy = _launcher_variants(target, default_args)
@@ -153,7 +154,7 @@ def _write_launcher(
             # marked or legacy unmarked variant, targeting a version
             # directory that really exists under the selected prefix) is
             # ours and may be repointed. Anything else stays refused.
-            owned_prior = existing in owned_bodies or any(
+            owned_prior = is_owned(existing) or any(
                 existing in _launcher_variants(prior, default_args)
                 for prior in prior_targets
             )
@@ -262,7 +263,6 @@ def install(
     # The archive backing this install has already been SHA-256-verified
     # above (downloaded-and-verified, or retained-and-reverified) before this
     # line ever repoints a launcher.
-    native_agy = _default_native_agy()
     _write_launcher(
         launcher,
         launch_target(executable),
@@ -271,12 +271,25 @@ def install(
             prefix, runtime_prefix, version_dir, dist.executable
         ),
         # Switching back from a managed native-agy launcher is a repoint, not a takeover.
-        owned_bodies=frozenset(_launcher_variants(native_agy, NATIVE_AGY_ARGS)) if native_agy else frozenset(),
+        is_owned=lambda existing: _native_agy_launcher_target(existing) is not None,
     )
     return {"version_dir": version_dir, "executable": executable, "launcher": launcher}
 
 
 NATIVE_AGY_ARGS = ("acp",)
+
+
+def _native_agy_launcher_target(text: str) -> Path | None:
+    """The agy target of a launcher ``install_native_agy`` wrote, proven by its exact bytes."""
+    if os.name == "nt":
+        match = re.search(r'^"([^"]+)" acp %\*$', text, re.MULTILINE)
+        target = match.group(1) if match else None
+    else:
+        match = re.search(r"^exec '((?:[^']|'\\'')*)' 'acp' \"\$@\"$", text, re.MULTILINE)
+        target = match.group(1).replace("'\\''", "'") if match else None
+    if target and text in _launcher_variants(Path(target), NATIVE_AGY_ARGS):
+        return Path(target)
+    return None
 
 
 def _default_native_agy() -> Path | None:
@@ -325,7 +338,7 @@ def install_native_agy(
                 pass
         for executable in official:
             owned.update(_launcher_variants(executable, dist.args))
-    _write_launcher(launcher, target, NATIVE_AGY_ARGS, owned_bodies=frozenset(owned))
+    _write_launcher(launcher, target, NATIVE_AGY_ARGS, is_owned=owned.__contains__)
     return {"executable": target, "launcher": launcher}
 
 

@@ -712,6 +712,11 @@ def resolve_launch(
     the official managed launcher ``command`` names, except that the native
     ``agy acp`` CLI replaces it when ``prefer_native_agy_cli`` is on or the
     launcher is not installed.  Configured arguments follow either default.
+
+    A command named ``antigravity-acp-official`` is always the default, even
+    when passed explicitly: Hermes hands a parent's launcher to delegated
+    agents as ``acp_command``, so honouring it would launch the pinned server
+    in a subagent whose parent resolved ``agy acp``.
     """
     if explicit and not is_default_launcher(command):
         return command, list(args)

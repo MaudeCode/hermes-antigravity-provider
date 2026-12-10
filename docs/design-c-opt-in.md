@@ -32,7 +32,7 @@ model:
 
 There is no automatic engine fallback in any failure mode: neither engine ever retries a side-effecting tool execution on the other.
 
-Runtime launcher resolution checks overrides in strict precedence order: an explicit `acp_command=` argument, then `HERMES_ANTIGRAVITY_ACP_MCP_COMMAND`, then `HERMES_ANTIGRAVITY_ACP_COMMAND`, then the `acp_command` plugin setting (each paired with the configured arguments), then `profile.process_command`. When that command is the official `antigravity-acp-official` launcher, Google's native `agy` CLI (`~/.local/bin/agy`, then `PATH`) runs as `agy acp` instead if `prefer_native_agy_cli` is on or the launcher is not installed. `python3 scripts/install_official.py --native-agy [PATH]` points the managed launcher itself at `agy acp`.
+Runtime launcher resolution checks overrides in strict precedence order: an explicit `acp_command=` argument that does not name the official launcher, then `HERMES_ANTIGRAVITY_ACP_MCP_COMMAND`, then `HERMES_ANTIGRAVITY_ACP_COMMAND`, then the `acp_command` plugin setting (each paired with the configured arguments), then `profile.process_command`. When that command is the official `antigravity-acp-official` launcher, Google's native `agy` CLI (`~/.local/bin/agy`, then `PATH`) runs as `agy acp` instead if `prefer_native_agy_cli` is on or the launcher is not installed. `python3 scripts/install_official.py --native-agy [PATH]` points the managed launcher itself at `agy acp`.
 
 | Environment variable | Scope | Behavior |
 |---|---|---|

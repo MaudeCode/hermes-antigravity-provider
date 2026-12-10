@@ -586,3 +586,30 @@ def test_symlinked_launcher_still_refused_with_prior_targets(tmp_path, monkeypat
         )
     assert launcher.is_symlink()
     assert outside.read_text(encoding="utf-8") == "#!/bin/sh\n"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fake archive body is a POSIX fixture")
+@pytest.mark.parametrize("tampered", [False, True])
+def test_install_restores_pinned_launcher_over_any_managed_native_agy_launcher(
+    tmp_path, monkeypatch, tampered
+):
+    module = _load_official_installer(f"native_restore_{tampered}")
+    _patched(monkeypatch, module, sha256=ARCHIVE_SHA256, serve=ARCHIVE, name="native")
+    prefix, bin_dir = tmp_path / "opt" / "antigravity-acp", tmp_path / "bin"
+    agy = tmp_path / "custom dir" / "agy"  # outside ~/.local/bin and PATH
+    agy.parent.mkdir()
+    agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    agy.chmod(0o755)
+    module.install_native_agy(agy, prefix, bin_dir)
+    _, launcher = _paths(prefix, bin_dir, module)
+    if tampered:
+        launcher.write_text(launcher.read_text(encoding="utf-8") + "echo extra\n", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="unmanaged official ACP launcher"):
+            module.install(prefix, bin_dir)
+        assert launcher.read_text(encoding="utf-8").endswith("echo extra\n")
+        return
+
+    result = module.install(prefix, bin_dir)
+    assert launcher.read_text(encoding="utf-8") == module._launcher_variants(
+        result["executable"], ("--uid=",)
+    )[0]

@@ -118,3 +118,15 @@ def test_close_all_closes_standby_children_and_removes_their_cwds(spawns, tmp_pa
     reg.note_idle(conv)
     _drain(reg)
     assert len(spawns) == 1  # a closed registry never pre-warms again
+
+
+def test_idle_reaper_replaces_an_expired_standby(spawns, tmp_path):
+    reg = _registry(tmp_path)
+    _drain(reg)
+    expired = reg._standby[0]
+    expired.created_at -= reg._limits()[0]
+    reg._reap_from_timer()
+    _drain(reg)
+    assert expired.conn.closed and not os.path.exists(expired.cwd)
+    assert [background for background, _ in spawns] == [True, True]  # replaced in the background
+    assert [s.conn for s in reg._standby] == [spawns[1][1]]  # so the first chat after an idle spell starts warm

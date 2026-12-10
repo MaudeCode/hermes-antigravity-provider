@@ -1770,3 +1770,152 @@ def test_recreated_cwd_removed_on_close(tmp_path):
     assert os.path.isdir(recreated)
     conv.close()
     assert not os.path.isdir(recreated)
+
+
+def test_registry_background_reaper_closes_idle_child_without_followup_get(tmp_path):
+    """An idle Registry conversation and its child are reaped after TTL with no follow-up get()."""
+    behaviour = json.dumps({"script": [[{"text": "hi"}]], "log": str(tmp_path / "r.log"), "new_delay": 0})
+    conns: dict[str, AcpConnection] = {}
+    spawn_done: dict[str, float] = {}
+
+    def spawn(key: str, cwd: str):
+        conn = AcpConnection(sys.executable, [FAKE, behaviour], cwd)
+        conn.start()
+        conn.initialize()
+        conns[key] = conn
+        spawn_done[key] = time.monotonic()
+        return conn
+
+    reg = Registry(spawn, idle_ttl=0.05)
+    try:
+        conv = reg.get("k-auto")
+        res = conv.run([SYS, U1], [], "m")
+        assert res["text"] == "hi"
+        # last_used must refresh when the turn settles back to idle (after spawn/finish), not only at begin().
+        assert conv.last_used >= spawn_done["k-auto"]
+        proc = conns["k-auto"]._proc
+        assert proc is not None
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            pytest.fail("Registry background reaper did not close expired idle child within 10s")
+        assert proc.poll() is not None
+        assert conv.closed
+        assert "k-auto" not in reg._conversations
+        reaper = getattr(reg, "_reaper", None)
+        assert reaper is not None and not reaper.is_armed
+    finally:
+        reg.close_all()
+
+
+def test_registry_background_reaper_preserves_live_conversation_until_turn_finishes(tmp_path):
+    """Background reaping never closes a live mid-turn conversation, and reaps it once idle."""
+    live_behaviour = json.dumps({
+        "script": [[{"call": {"name": "fetch", "arguments": {"k": "a"}}}, {"text": "live done"}]],
+        "log": str(tmp_path / "live.log"),
+        "new_delay": 0,
+    })
+    idle_behaviour = json.dumps({
+        "script": [[{"text": "idle done"}]],
+        "log": str(tmp_path / "idle.log"),
+        "new_delay": 0,
+    })
+    behaviours = {"live": live_behaviour, "idle": idle_behaviour}
+    conns: dict[str, AcpConnection] = {}
+
+    def spawn(key: str, cwd: str):
+        conn = AcpConnection(sys.executable, [FAKE, behaviours[key]], cwd)
+        conn.start()
+        conn.initialize()
+        conns[key] = conn
+        return conn
+
+    reg = Registry(spawn, idle_ttl=0.05)
+    try:
+        c_live = reg.get("live")
+        live_msgs = [SYS, U1]
+        r1 = c_live.run(live_msgs, TOOLS, "m")
+        assert c_live.live and r1["tool_calls"]
+
+        c_idle = reg.get("idle")
+        assert c_idle.run([SYS, U1], TOOLS, "m")["text"] == "idle done"
+
+        # Waiting for the later-idle sibling proves the background timer fired past c_live's TTL too.
+        idle_proc = conns["idle"]._proc
+        assert idle_proc is not None
+        try:
+            idle_proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            pytest.fail("Registry background reaper did not reap idle sibling within 10s")
+        assert c_idle.closed and "idle" not in reg._conversations
+        assert not c_live.closed and "live" in reg._conversations
+        live_proc = conns["live"]._proc
+        assert live_proc is not None and live_proc.poll() is None
+        reaper = getattr(reg, "_reaper", None)
+        assert reaper is not None and not reaper.is_armed
+
+        # Completing c_live's turn settles it to idle and arms the background reaper.
+        live_msgs += [asst(r1["tool_calls"]), *tool_rows(r1["tool_calls"], ["A"])]
+        r2 = c_live.run(live_msgs, TOOLS, "m")
+        assert r2["text"] == "live done" and not c_live.live
+        try:
+            live_proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            pytest.fail("Registry background reaper did not reap newly settled conversation within 10s")
+        assert c_live.closed and "live" not in reg._conversations
+    finally:
+        reg.close_all()
+
+
+def test_registry_max_idle_warm_zero_closes_child_immediately_after_turn(tmp_path):
+    """max_idle_warm=0 disables idle retention without waiting for a second conversation."""
+    behaviour = json.dumps({"script": [[{"text": "hi"}]], "log": str(tmp_path / "z.log"), "new_delay": 0})
+    conns: dict[str, AcpConnection] = {}
+
+    def spawn(key: str, cwd: str):
+        conn = AcpConnection(sys.executable, [FAKE, behaviour], cwd)
+        conn.start()
+        conn.initialize()
+        conns[key] = conn
+        return conn
+
+    reg = Registry(spawn, idle_ttl=1800.0, max_idle_warm=0)
+    try:
+        conv = reg.get("k-zero")
+        res = conv.run([SYS, U1], [], "m")
+        assert res["text"] == "hi"
+        assert conv.closed
+        proc = conns["k-zero"]._proc
+        assert proc is not None and proc.poll() is not None
+        assert "k-zero" not in reg._conversations
+        reaper = getattr(reg, "_reaper", None)
+        assert reaper is not None and not reaper.is_armed
+    finally:
+        reg.close_all()
+
+
+def test_registry_close_all_cancels_armed_background_timer(tmp_path):
+    """Registry.close_all() cancels any armed background timer cleanly."""
+    behaviour = json.dumps({"script": [[{"text": "hi"}]], "log": str(tmp_path / "c.log"), "new_delay": 0})
+
+    def spawn(key: str, cwd: str):
+        conn = AcpConnection(sys.executable, [FAKE, behaviour], cwd)
+        conn.start()
+        conn.initialize()
+        return conn
+
+    reg = Registry(spawn, idle_ttl=1800.0)
+    try:
+        conv = reg.get("k-close")
+        assert conv.run([SYS, U1], [], "m")["text"] == "hi"
+        reaper = getattr(reg, "_reaper", None)
+        assert reaper is not None and reaper.is_armed
+        timer = reaper._timer
+        assert timer is not None and timer.daemon
+
+        reg.close_all()
+        assert not reaper.is_armed
+        timer.join(timeout=10.0)
+        assert not timer.is_alive()
+    finally:
+        reg.close_all()

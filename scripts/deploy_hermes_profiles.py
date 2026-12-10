@@ -91,6 +91,7 @@ REQUIRED = (
     "parked/acp_connection.py",
     "parked/client.py",
     "parked/conversation.py",
+    "parked/idle_reaper.py",
     "parked/matcher.py",
     "parked/parked_mcp.py",
     "parked/permission.py",

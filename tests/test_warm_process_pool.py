@@ -589,3 +589,70 @@ def test_warm_pool_module_seam_shares_state_and_honors_client_monkeypatches(
     assert module._effective_warm_idle_ttl() == 12.5
     assert module._effective_warm_max_per_key() == 4
     assert module._effective_warm_max_total() == 9
+
+
+def test_warm_pool_background_reaper_terminates_expired_child_without_followup_calls(
+    fake, tmp_path, monkeypatch
+) -> None:
+    """An expired parked child is reaped on a background timer with zero follow-up calls."""
+    module, script, counter = fake
+    monkeypatch.setattr(module, "_WARM_IDLE_TTL_SECONDS", 0.05)
+    client = _client(module, tmp_path, script, counter)
+    with client._session(30.0):
+        assert len(client._active_processes) == 1
+        proc = next(iter(client._active_processes))
+    # No subsequent warm_acquire/warm_park calls: the background reaper must terminate proc.
+    try:
+        proc.wait(timeout=10.0)
+    except subprocess.TimeoutExpired:
+        pytest.fail("warm-pool background reaper did not terminate expired child within 10s")
+    assert proc.poll() is not None
+    assert not module._warm_pool
+    reaper = getattr(module._warm_pool_mod, "_warm_pool_reaper", None)
+    assert reaper is not None and not reaper.is_armed
+
+
+def test_warm_acquire_sweeps_expired_entries_across_other_keys(
+    fake, tmp_path
+) -> None:
+    """Acquiring under key B also sweeps expired entries parked under key A."""
+    module, script, counter = fake
+    client = _client(module, tmp_path, script, counter)
+    with client._session(30.0, affinity_key="conv-a"):
+        pass
+    with client._session(30.0, affinity_key="conv-b"):
+        pass
+
+    key_a = next(k for k in module._warm_pool if k[3] == "conv-a")
+    proc_a = module._warm_pool[key_a][0]["proc"]
+    module._warm_pool[key_a][0]["idle_since"] = -10_000.0
+
+    chosen = client._warm_acquire("conv-b", "")
+    try:
+        assert chosen is not None
+        assert key_a not in module._warm_pool
+        proc_a.wait(timeout=10.0)
+        assert proc_a.poll() is not None
+    finally:
+        if chosen is not None:
+            client._release_process(chosen["proc"])
+
+
+def test_shutdown_warm_pool_cancels_armed_background_timer(
+    fake, tmp_path
+) -> None:
+    """_shutdown_warm_pool() cancels any armed background timer cleanly."""
+    module, script, counter = fake
+    client = _client(module, tmp_path, script, counter)
+    with client._session(30.0):
+        pass
+
+    reaper = getattr(module._warm_pool_mod, "_warm_pool_reaper", None)
+    assert reaper is not None and reaper.is_armed
+    timer = reaper._timer
+    assert timer is not None and timer.daemon
+
+    module._shutdown_warm_pool()
+    assert not reaper.is_armed
+    timer.join(timeout=10.0)
+    assert not timer.is_alive()

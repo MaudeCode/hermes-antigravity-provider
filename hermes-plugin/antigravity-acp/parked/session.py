@@ -38,7 +38,7 @@ NATIVE_TOOLS = [
     "browser_list_network_requests", "capture_browser_console_logs", "capture_browser_screenshot",
     "list_browser_pages", "command_status", "search_in_file", "view_content_chunk", "read_board",
     "manage_inbox", "notify_user", "list_permissions", "list_plugin_accounts", "search_marketplace",
-    "swarm_wait",
+    "swarm_wait", "update_steps",  # update_steps: declared by native agy acp 1.5.26
 ]  # fmt: skip
 
 # ACP stopReason -> OpenAI-style finish_reason ("cancelled" has no OpenAI equivalent).

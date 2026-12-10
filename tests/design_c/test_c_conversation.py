@@ -386,9 +386,12 @@ def test_facade_launches_configured_agy_command_with_configured_args(tmp_path, m
     msgs = [SYS, {"role": "user", "content": "native agy turn " + tmp_path.name}]
     assert client.chat.completions.create(model="m", messages=msgs, tools=TOOLS).choices[0].message.content == "native"
 
-    expected = ["acp"] if args_env.startswith("[") else ["acp", "--disable-telemetry"]
+    configured = ["acp"] if args_env.startswith("[") else ["acp", "--disable-telemetry"]
+    profile = tmp_path / "hermes-home" / "cache" / "agy-parked-profile"  # HAP-9 isolation flags follow
+    expected = [*configured, "--include-default-customizations=false", "--gemini-dir", str(profile),
+                "--agent", "hermes-parked"]
     assert argv_log.read_text(encoding="utf-8").splitlines() == expected
-    assert (str(agy), expected) in mux_checks
+    assert (str(agy), configured) in mux_checks
     assert any(key[2:] == (str(agy), tuple(expected)) for key in facade._registries)
     client.close()
 

@@ -3043,9 +3043,9 @@ class Registry:
 
     def _reap_from_timer(self) -> float | None:
         _, cap = self._limits()
-        next_deadline = self.reap_idle(enforce_cap=(cap == 0), sync_reaper=False)
-        self.schedule_prewarm()  # replace a standby that just expired, or the next new chat after idle starts cold
-        return next_deadline
+        # No pre-warm here: replacing an expired standby would keep an idle (or hot-reload-orphaned) registry
+        # spawning a child every TTL forever. Traffic (claim_standby, note_idle) resumes pre-warming.
+        return self.reap_idle(enforce_cap=(cap == 0), sync_reaper=False)
 
     def note_idle(self, conv: Conversation) -> None:
         """Notify the registry that a tracked conversation settled back to idle or closed."""

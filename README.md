@@ -31,7 +31,7 @@ or emulates Google OAuth tokens.
 
 | Topic | Status |
 |---|---|
-| Standalone | [v0.12.3](https://github.com/MaudeCode/hermes-antigravity-provider/releases), ACP server 1.5.2 |
+| Standalone | [v0.12.3](https://github.com/MaudeCode/hermes-antigravity-provider/releases/tag/v0.12.3), ACP server 1.5.2 |
 | Hermes | `>=0.21.6` CI-proven floor; stable baseline v1.0.0 |
 | OS evidence | Ubuntu 24.04 x86_64 dedicated-UID clean room; Linux aarch64, macOS arm64, Windows x64/arm64 native hosted-CI lifecycle evidence |
 | Catalog (checked 2026-12-08) | Listed for Linux, macOS, and Windows at 0.12.0; see [official entry](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/hermes-antigravity-provider.yaml) for the current pin |
@@ -47,7 +47,7 @@ No Docker, sudo, account mux, or Hermes fork is needed.
 On Linux or macOS:
 
 ```bash
-git clone https://github.com/MaudeCode/hermes-antigravity-provider.git
+git clone --branch v0.12.3 https://github.com/MaudeCode/hermes-antigravity-provider.git
 cd hermes-antigravity-provider
 python3 scripts/install_acp.py install
 python3 scripts/install_acp.py status

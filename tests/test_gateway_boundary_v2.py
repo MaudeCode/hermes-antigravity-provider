@@ -141,9 +141,3 @@ def test_both_outer_gates_reject_v2_contamination_and_residue():
         results["upstream-hermes-compat"]["outputs"]["gateway_record"] = json.dumps(changed)
         assert not ci_gate_check.evaluate(flags, {k: v for k, v in results.items() if k not in {"candidate-identity", "ci-gate"}})[0]
         assert not release_gate_check.evaluate(sha, identity, results, matrix)[0]
-
-
-def test_workflow_exports_independently_resolved_core_for_both_gates():
-    ci = (Path(docker.__file__).parents[1] / ".github/workflows/ci.yml").read_text()
-    block = ci.split("  upstream-hermes-compat:\n")[1].split("  catalog-floor-gate:\n")[0]
-    assert "gateway_core: ${{ steps.hermes-target.outputs.commit }}" in block

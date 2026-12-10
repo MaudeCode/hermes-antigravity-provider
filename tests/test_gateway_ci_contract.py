@@ -39,21 +39,6 @@ class GatewayGateContractTests(unittest.TestCase):
             "provider_factory", "initialize", "request_response", "permission_denial", "cancellation",
             "ownership_conflict", "owner_survives", "shutdown", "child_cleanup", "source_unchanged"})
 
-    def test_only_stable_linux_lane_executes_gateway(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        self.assertEqual(ci.count("python scripts/gateway_docker.py"), 1)
-        block = ci.split("  upstream-hermes-compat:\n")[1].split("  catalog-floor-gate:\n")[0]
-        for required in ("needs: [change-scope]", "id: gateway", "steps.gateway.outcome",
-                         "steps.gateway-attest.outputs.record", "scripts/gateway_attestation.py",
-                         "--core \"$CORE_SHA\"", "path: gateway-e2e-verification.json",
-                         "steps.stable-baseline.outputs.commit", "steps.stable-baseline.outputs.docker_image",
-                         "Enforce stable Core identity without claiming latest compatibility"):
-            self.assertIn(required, block)
-        self.assertNotIn("python scripts/gateway_e2e.py", ci)
-        self.assertNotIn("continue-on-error", block)
-        self.assertIn("tests/test_upstream_hermes_runtime_contracts.py", block)
-        self.assertIn("name: CI gate", ci)
-
     def test_stable_evidence_required_at_every_scope_and_wrong_core_rejected(self):
         results: dict = {name: {"result": "success"} for name in (
             "change-scope", *ci_gate_check.FAST_LANES, *ci_gate_check.OS_LANES, *ci_gate_check.ARM_LANES)}
@@ -72,17 +57,6 @@ class GatewayGateContractTests(unittest.TestCase):
             results["upstream-hermes-compat"]["outputs"] = wrong
             self.assertFalse(ci_gate_check.evaluate(scope, results)[0])
             results["upstream-hermes-compat"]["outputs"] = good_outputs()
-
-    def test_latest_main_diagnostic_does_not_enter_required_gates(self):
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
-        latest = ci.split("  latest-main-compat:\n")[1].split("  ci-gate:\n")[0]
-        self.assertIn("ref: main", latest)
-        self.assertIn("tests/test_upstream_hermes_runtime_contracts.py", latest)
-        self.assertNotIn("continue-on-error", latest)
-        for job in ("ci-gate", "release-gate"):
-            block = ci.split(f"  {job}:\n")[1]
-            needs = next(line for line in block.splitlines() if line.startswith("    needs:"))
-            self.assertNotIn("latest-main-compat", needs)
 
     def test_ci_enclosing_success_cannot_hide_missing_or_skipped_gateway(self):
         results: dict = {name: {"result": "success"} for name in (

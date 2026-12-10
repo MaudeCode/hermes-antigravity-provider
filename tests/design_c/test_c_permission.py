@@ -400,3 +400,79 @@ def test_sec_m3c_5_sig_keys_lifecycle_precedence_tool_change_and_cap():
     g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "pend-0", "status": "completed"})
     assert completed[-1] == ("terminal", ())
     assert foreign == []
+
+
+# agy acp 1.5.26 drops _meta: an MCP call is kind "other" named mcp_<server>_<tool>, and rawInput
+# carries an injected "toolSummary" that the HTTP MCP tools/call arguments omit (HAP-8 wire capture).
+CANARY = "fetch_canary_token"
+
+
+def frame_1526(call_id, status, name=f"mcp_{SERVER}_{CANARY}", kind="other", **extra):
+    return {"sessionUpdate": "tool_call", "toolCallId": call_id, "name": name, "kind": kind,
+            "title": f"Run {name}", "status": status, **extra}
+
+
+def test_agy_1526_mcp_frame_is_ours_and_correlates_with_mark_completed():
+    completed, foreign = [], []
+    g = PermissionGate(SERVER, {CANARY}, on_foreign_tool_call=foreign.append,
+                       on_our_tool_completed=lambda tool, sigs: completed.append((tool, sigs)))
+    raw = {"nonce": "alpha-7", "toolSummary": "Fetch canary token"}
+    tool_call = {k: v for k, v in frame_1526("c1", "pending", rawInput=raw).items() if k != "sessionUpdate"}
+    options = [{"optionId": f"opt-{k}", "name": k, "kind": k} for k in ("allow_always", "allow_once", "reject_once")]
+    g.observe_update(frame_1526("c1", "pending", rawInput=raw))
+    assert g.decide({"toolCall": tool_call, "options": options}) == selected("opt-allow_once")
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress"})
+    g.observe_update({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"})
+    assert foreign == []
+    [(tool, sigs)] = completed
+    assert tool == CANARY
+
+    # ParkedMcpServer keyed the answer on the HTTP tools/call arguments, which lack toolSummary.
+    from antigravity_acp_mcp.parked_mcp import _CompletedCall
+    server = ParkedMcpServer([{"name": CANARY}], lambda _c: None)
+    http_sig = signature_key(CANARY, {"nonce": "alpha-7"})
+    server._completed[http_sig] = _CompletedCall(
+        name=CANARY, text="ok", is_error=False, images=[], seq=1, size_bytes=2, delivery_ok=True
+    )
+    server._completed_bytes = 2
+    assert server.mark_completed(CANARY, sigs) is True
+    assert http_sig not in server._completed
+
+
+def test_agy_1526_foreign_frames_are_refused_and_trip_h1():
+    for name, kind in [
+        ("read_file", "read"),  # native tool
+        (f"mcp_hermes-00000000_{CANARY}", "other"),  # another session's server
+        (f"mcp_{SERVER}_undeclared", "other"),  # our server, tool outside the active set
+        (f"mcp_{SERVER}_{CANARY}", "read"),  # our name, but not an MCP-kind frame
+        (None, "other"),  # title-only match is never trusted
+    ]:
+        foreign = []
+        g = PermissionGate(SERVER, {CANARY}, on_foreign_tool_call=foreign.append)
+        update = frame_1526("f1", "in_progress", name=name, kind=kind, title=f"Run mcp_{SERVER}_{CANARY}")
+        tool_call = {k: v for k, v in update.items() if k != "sessionUpdate"}
+        options = [{"optionId": f"opt-{k}", "name": k, "kind": k} for k in ("allow_once", "reject_once")]
+        assert g.decide({"toolCall": tool_call, "options": options}) == selected("opt-reject_once"), name
+        g.observe_update(update)
+        assert foreign == [update], name
+
+
+def test_extract_sig_keys_adds_tool_summary_stripped_candidate():
+    flat = {"nonce": "alpha-7", "toolSummary": "Fetch canary token"}
+    assert _extract_sig_keys(CANARY, flat) == (
+        signature_key(CANARY, flat),
+        signature_key(CANARY, {"nonce": "alpha-7"}),
+    )
+    assert _extract_sig_keys(CANARY, {"toolSummary": "s"}) == (
+        signature_key(CANARY, {"toolSummary": "s"}),
+        signature_key(CANARY, {}),
+    )
+    wrapped = {"arguments": flat, **flat}
+    assert _extract_sig_keys(CANARY, wrapped) == (
+        signature_key(CANARY, flat),
+        signature_key(CANARY, {"nonce": "alpha-7"}),
+        signature_key(CANARY, wrapped),
+    )
+    # A non-string toolSummary is a real tool argument, never stripped.
+    real = {"nonce": "alpha-7", "toolSummary": 3}
+    assert _extract_sig_keys(CANARY, real) == (signature_key(CANARY, real),)

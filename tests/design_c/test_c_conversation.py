@@ -1168,6 +1168,63 @@ def test_open_interruptibly_prefers_cancelled_when_opener_exits_on_teardown(tmp_
         conv.close()
 
 
+@pytest.mark.parametrize(
+    ("case", "expected", "match"),
+    [
+        ("opener-failure", "ModelUnsupported", "Unknown model ID: fake-model-a"),
+        ("external-supersession", "ProviderError", "superseded by a newer request"),
+    ],
+)
+def test_open_interruptibly_surfaces_opener_failure_and_still_honours_supersession(
+        tmp_path, monkeypatch, case, expected, match):
+    """HAP-10: an opener whose own _fail() advanced gen while conn.close() is still running must surface
+    its real error, not "superseded"; a gen advanced by someone else still interrupts the wait."""
+    from antigravity_acp_mcp import conversation as conv_mod
+    from antigravity_acp_mcp.acp_connection import AcpRpcError
+
+    blocked = threading.Event()  # the opener thread is parked inside the gated step
+    polled = threading.Event()  # the create thread polled the opener again after it parked
+    real_join = threading.Thread.join
+
+    def join(self, timeout=None):
+        if blocked.is_set() and self.name.startswith("acp-open-"):
+            polled.set()
+        return real_join(self, timeout)
+
+    def park():
+        blocked.set()
+        assert polled.wait(5)
+
+    class GatedConn:
+        exited = False
+
+        def close(self):
+            if case == "opener-failure":
+                park()  # a slow child teardown inside the opener's own _fail(drop_conn=True)
+
+    def fake_new_session(*_a, **_kw):
+        if case == "opener-failure":
+            raise AcpRpcError(-32602, "Unknown model ID: fake-model-a")
+        with conv.lock:
+            conv.gen += 1  # a newer request took the conversation while session/new is still blocked
+        park()
+        raise AcpRpcError(-32603, "late session/new")
+
+    monkeypatch.setattr(threading.Thread, "join", join)
+    monkeypatch.setattr(conv_mod, "new_session", fake_new_session)
+    conv = Conversation("k1", lambda *_a: GatedConn(), cwd=str(tmp_path))
+    try:
+        with pytest.raises(getattr(conv_mod, expected), match=match) as info:
+            conv._open_interruptibly(conv.gen, [SYS, U1], [], "m", "[]", threading.Event())
+        assert type(info.value).__name__ == expected
+    finally:
+        polled.set()
+        for th in threading.enumerate():
+            if th.name.startswith("acp-open-"):
+                real_join(th, 5)
+        conv.close()
+
+
 def test_cancel_allows_prompt_thread_to_flush_session_cancel_before_conn_close(tmp_path):
     conv = Conversation("k1", lambda *_a: None, cwd=str(tmp_path))
     try:

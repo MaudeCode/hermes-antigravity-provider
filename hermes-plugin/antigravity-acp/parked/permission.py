@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from typing import Any
 
 from .acp_connection import CANCELLED_OUTCOME
@@ -28,6 +28,25 @@ def _our_meta(meta: Any, server_name: str, tool_names: Collection[str]) -> bool:
         and mcp.get("server") == server_name
         and mcp.get("tool") in tool_names
     )
+
+
+def _our_tool_name(payload: Mapping[str, Any], server_name: str, tool_names: Collection[str]) -> str | None:
+    """This session's MCP tool a ``toolCall``/``tool_call`` frame invokes, else ``None``.
+
+    agy 1.5.2 marks MCP calls with ``_meta``; agy 1.5.26 drops it and sends ``kind: "other"`` with
+    ``name: "mcp_<server>_<tool>"``. ``server_name`` is minted per session, so a native tool cannot
+    forge the prefix. Never matches on ``title``.
+    """
+    meta = payload.get("_meta")
+    if _our_meta(meta, server_name, tool_names):
+        return str(meta["mcp"]["tool"])
+    name = payload.get("name")
+    prefix = f"mcp_{server_name}_"
+    if payload.get("kind") == "other" and isinstance(name, str) and name.startswith(prefix):
+        tool = name[len(prefix):]
+        if tool in tool_names:
+            return tool
+    return None
 
 
 def _bounded_equal(
@@ -91,6 +110,16 @@ def _dedupe_sigs(candidates: list[bytes | None]) -> tuple[bytes, ...]:
     return tuple(out)
 
 
+def _arg_sigs(tool_name: str, args: dict[str, Any]) -> list[bytes | None]:
+    """Exact signature, then one without the ``toolSummary`` agy 1.5.26 injects into ``rawInput``
+    but omits from the HTTP MCP ``tools/call`` arguments. The exact one stays first so a tool with
+    a real ``toolSummary`` parameter still matches."""
+    sigs = [signature_key(tool_name, args)]
+    if isinstance(args.get("toolSummary"), str):
+        sigs.append(signature_key(tool_name, {k: v for k, v in args.items() if k != "toolSummary"}))
+    return sigs
+
+
 def _extract_sig_keys(tool_name: str, raw_input: Any) -> tuple[bytes, ...]:
     """Extract ordered candidate signature keys from ACP ``rawInput``.
 
@@ -123,9 +152,9 @@ def _extract_sig_keys(tool_name: str, raw_input: Any) -> tuple[bytes, ...]:
                     )
             if is_wrapper:
                 return _dedupe_sigs(
-                    [signature_key(tool_name, inner), signature_key(tool_name, raw_input)]
+                    [*_arg_sigs(tool_name, inner), signature_key(tool_name, raw_input)]
                 )
-        return _dedupe_sigs([signature_key(tool_name, raw_input)])
+        return _dedupe_sigs(_arg_sigs(tool_name, raw_input))
     except Exception:  # noqa: BLE001 - defensive: rawInput is untrusted ACP wire data
         return ()
 
@@ -143,7 +172,7 @@ class PermissionGate:
         self._on_foreign = on_foreign_tool_call
         self._on_our_completed = on_our_tool_completed
         self._lock = threading.Lock()
-        self._ours: set[str] = set()  # toolCallIds first seen carrying our _meta
+        self._ours: set[str] = set()  # toolCallIds first seen as our MCP calls (_our_tool_name)
         self._our_tools: dict[str, str] = {}  # toolCallId -> our tool name
         self._our_sig_keys: dict[str, tuple[bytes, ...]] = {}  # toolCallId -> candidate sig_keys
         self._completed_ours: set[str] = set()  # toolCallIds already reported completed
@@ -160,14 +189,14 @@ class PermissionGate:
         """Response result for a ``session/request_permission`` request."""
         tool_call = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
         options = [o for o in params.get("options") or [] if isinstance(o, dict)]
-        allowed = _our_meta(tool_call.get("_meta"), self.server_name, self.tool_names)
-        for kind in ("allow_once", "reject_once") if allowed else ("reject_once",):
+        our_tool = _our_tool_name(tool_call, self.server_name, self.tool_names)
+        for kind in ("allow_once", "reject_once") if our_tool else ("reject_once",):
             for option in options:
                 if option.get("kind") == kind and option.get("optionId"):
                     if kind == "allow_once":
                         call_id = str(tool_call.get("toolCallId") or "")
-                        if call_id:
-                            tool_name = str(tool_call["_meta"]["mcp"]["tool"])
+                        if call_id and our_tool:
+                            tool_name = our_tool
                             raw_input = tool_call.get("rawInput")
                             with self._lock:
                                 already_completed = call_id in self._completed_ours
@@ -206,8 +235,8 @@ class PermissionGate:
         title = str(update.get("title") or "")[:60]
         raw_input = update.get("rawInput")
         has_raw_input = isinstance(raw_input, dict) and bool(raw_input)
-        is_ours_meta = _our_meta(update.get("_meta"), self.server_name, self.tool_names)
-        meta_tool = str(update["_meta"]["mcp"]["tool"]) if is_ours_meta else ""
+        meta_tool = _our_tool_name(update, self.server_name, self.tool_names) or ""
+        is_ours_meta = bool(meta_tool)
 
         hash_tool = ""
         if call_id and has_raw_input:

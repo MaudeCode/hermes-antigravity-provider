@@ -65,6 +65,9 @@ def _flat_manifest() -> dict[str, str]:
 
 
 EXPECTED_CONFIG_SCHEMA_TYPES = {
+    "acp_command": "str",
+    "acp_args": "str",
+    "prefer_native_agy_cli": "bool",
     "thinking_level": "str",
     "collapse_effort_models": "bool",
     "max_idle_warm": "int",

@@ -32,13 +32,15 @@ model:
 
 There is no automatic engine fallback in any failure mode: neither engine ever retries a side-effecting tool execution on the other.
 
-Runtime launcher resolution checks environment overrides in strict precedence order: explicit `command=` argument, then `HERMES_ANTIGRAVITY_ACP_MCP_COMMAND`, then `HERMES_ANTIGRAVITY_ACP_COMMAND`, then `profile.process_command` (which defaults to the official launcher).
+Runtime launcher resolution checks overrides in strict precedence order: an explicit `acp_command=` argument, then `HERMES_ANTIGRAVITY_ACP_MCP_COMMAND`, then `HERMES_ANTIGRAVITY_ACP_COMMAND`, then the `acp_command` plugin setting (each paired with the configured arguments), then `profile.process_command`. When that command is the official `antigravity-acp-official` launcher, Google's native `agy` CLI (`~/.local/bin/agy`, then `PATH`) runs as `agy acp` instead if `prefer_native_agy_cli` is on or the launcher is not installed. `python3 scripts/install_official.py --native-agy [PATH]` points the managed launcher itself at `agy acp`.
 
 | Environment variable | Scope | Behavior |
 |---|---|---|
 | `HERMES_ANTIGRAVITY_ACP_MCP_COMMAND` | Launcher override (highest env priority) | Executable path or `PATH` command for the Parked-MCP profiles |
 | `HERMES_ANTIGRAVITY_ACP_COMMAND` | Shared launcher fallback | Used when `HERMES_ANTIGRAVITY_ACP_MCP_COMMAND` is unset or empty |
-| `HERMES_ANTIGRAVITY_ACP_MCP_ARGS` | Launcher arguments | Extra arguments exposed through `ProviderProfile.process_args_env_var` |
+| `HERMES_ANTIGRAVITY_ACP_MCP_ARGS` | Launcher arguments (highest env priority) | JSON string array or shell-quoted string; malformed values fail the launch |
+| `HERMES_ANTIGRAVITY_ACP_ARGS` | Shared launcher arguments fallback | Used when `HERMES_ANTIGRAVITY_ACP_MCP_ARGS` is unset or empty; also `ProviderProfile.process_args_env_var` |
+| `HERMES_ANTIGRAVITY_ACP_PREFER_NATIVE_AGY_CLI` | Native `agy acp` opt-in | `1` runs the default launcher as `agy acp` even when `antigravity-acp-official` is installed |
 | `HERMES_ANTIGRAVITY_ACP_MCP_THINKING_LEVEL` | Thinking level override | One of `low`, `medium`, `high`, `xhigh`; overrides Hermes `reasoning_effort` |
 | `HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS` | Live model-discovery cache TTL | Bounds the `session/new` model-surface probe cache |
 

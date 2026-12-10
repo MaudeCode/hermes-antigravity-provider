@@ -149,13 +149,15 @@ class AntigravityAcpMcpProfile(ProviderProfile):
     def _server_model_rows(self) -> list[dict[str, Any]] | None:
         try:
             raw_env = _profile_raw_env()
-            launcher_command = _configured_command(raw_env) or self.process_command
+            launcher_command, launcher_args = _plugin_config.resolve_launch(
+                self.process_command, self.process_args, source_env=raw_env
+            )
             raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
-                command=launcher_command, args=tuple(self.process_args), raw_env=raw_env
+                command=launcher_command, args=launcher_args, raw_env=raw_env
             )
         except Exception:  # noqa: BLE001 - discovery must fail closed on broken profile policy
             return None
-        launcher = (launcher_command, tuple(self.process_args))
+        launcher = (launcher_command, tuple(launcher_args))
         cache_key = (owner_home, isolated_home, launcher)
         cache_lock = getattr(self, "_models_cache_lock", None)
         if cache_lock is None:

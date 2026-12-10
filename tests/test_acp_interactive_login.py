@@ -612,3 +612,41 @@ def test_reachable_host_falls_back_to_placeholder(monkeypatch):
     guidance = login._tunnel_guidance(AUTH_URL, 330)
     assert guidance is not None
     assert any("@<host>" in line for line in guidance)
+
+
+def test_native_agy_install_writes_a_managed_login_launcher(tmp_path):
+    import subprocess
+
+    login = load_login()
+    script = ROOT / "scripts" / "install_official.py"
+    spec = importlib.util.spec_from_file_location("test_acp_install_official", script)
+    assert spec and spec.loader
+    installer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(installer)
+    agy = tmp_path / "agy-bin" / ("agy.exe" if os.name == "nt" else "agy")
+    agy.parent.mkdir()
+    agy.write_text("#!/bin/sh\n", encoding="utf-8")
+    agy.chmod(0o755)
+    prefix, bin_dir = tmp_path.resolve() / "opt", tmp_path.resolve() / "bin"
+    bin_dir.mkdir()
+    launcher = bin_dir / login._launcher_name()
+
+    def run_cli():
+        return subprocess.run(
+            [sys.executable, str(script), "--native-agy", str(agy), "--prefix", str(prefix), "--bin-dir", str(bin_dir)],
+            capture_output=True, text=True, check=False,
+        )
+
+    launcher.write_text("#!/bin/sh\necho mine\n", encoding="utf-8")
+    assert run_cli().returncode == 2  # an unmanaged launcher is never taken over
+    assert launcher.read_text(encoding="utf-8") == "#!/bin/sh\necho mine\n"
+
+    # The managed pinned-server launcher is ours, so it is repointed at `agy acp`.
+    dist = installer.resolve_distribution()
+    par = prefix / installer.VERSION / dist.executable
+    par.parent.mkdir(parents=True)
+    par.write_bytes(b"pinned")
+    launcher.write_text(installer._launcher_variants(par, dist.args)[0], encoding="utf-8")
+    result = run_cli()
+    assert result.returncode == 0, result.stderr
+    assert launcher.read_text(encoding="utf-8") in login._managed_launcher_bodies(str(agy), ("acp",))

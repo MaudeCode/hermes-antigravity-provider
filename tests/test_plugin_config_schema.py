@@ -18,6 +18,8 @@ import types
 import uuid
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN_DIR = ROOT / "hermes-plugin" / "antigravity-acp"
@@ -579,3 +581,90 @@ def test_resolve_int_accepts_whole_number_float_and_rejects_fractional(
         "        max_idle_warm: -1.0\n",
     )
     assert pc.resolve_int("max_idle_warm", "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM", 2, minimum=0) == 2
+
+
+def _fake_executable(path: Path) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("official_installed", "prefer", "expected"),
+    [
+        (True, None, "official"),  # default keeps the pinned launcher
+        (True, "1", "agy"),  # the env opt-in wins over an installed launcher
+        (True, "config", "agy"),  # so does the config.yaml opt-in
+        (False, None, "agy"),  # no launcher: fall back to native agy instead of failing
+    ],
+)
+def test_default_launch_prefers_native_agy_only_when_asked_or_launcher_missing(
+    monkeypatch, tmp_path, official_installed, prefer, expected
+) -> None:
+    home = tmp_path / "hermes"
+    _clear_acp_env(monkeypatch)
+    mod_name, _ = _load_pkg(monkeypatch, home)
+    pc = sys.modules[f"{mod_name}.parked.plugin_config"]
+    pc.reset_cache()
+    user_home = tmp_path / "user"
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    local_bin = user_home / ".local" / "bin"
+    agy = _fake_executable(local_bin / ("agy.exe" if os.name == "nt" else "agy"))
+    official = str(local_bin / "antigravity-acp-official")
+    if official_installed:
+        _fake_executable(Path(official))
+    if prefer == "1":
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_PREFER_NATIVE_AGY_CLI", "1")
+    elif prefer == "config":
+        _write_config(
+            home,
+            "plugins:\n  entries:\n    antigravity-acp-provider:\n      settings:\n"
+            "        prefer_native_agy_cli: true\n",
+        )
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ARGS", "--disable-telemetry")
+
+    want = (agy, ["acp", "--disable-telemetry"]) if expected == "agy" else (official, ["--disable-telemetry"])
+    replay_client = importlib.import_module(f"{mod_name}.client").AntigravityACPClient
+    replay = replay_client(command=official)
+    assert (replay._acp_command, replay._acp_args) == want
+    parked = importlib.import_module(f"{mod_name}.parked.client")
+    assert parked._default_command() == want
+    # An explicit non-default launcher is never swapped for agy.
+    explicit = replay_client(acp_command="/opt/mux/agy-mux", acp_args=["--x"])
+    assert (explicit._acp_command, explicit._acp_args) == ("/opt/mux/agy-mux", ["--x"])
+
+
+def test_configured_launch_command_and_args_from_env_and_config(monkeypatch, tmp_path) -> None:
+    home = tmp_path / "hermes"
+    _clear_acp_env(monkeypatch)
+    _load_standalone_parked(monkeypatch, home)
+    parked = importlib.import_module("antigravity_acp_mcp.client")
+
+    cfg = _write_config(
+        home,
+        "plugins:\n  entries:\n    antigravity-acp-provider:\n      settings:\n"
+        "        acp_command: /cfg/agy\n"
+        "        acp_args: '[\"acp\", \"--cfg\"]'\n",
+    )
+    assert parked._default_command() == ("/cfg/agy", ["acp", "--cfg"])
+
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_COMMAND", "agy")
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_ARGS", '["acp"]')
+    assert parked._default_command() == ("agy", ["acp"])
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_ARGS", "acp --disable-telemetry")
+    assert parked._default_command() == ("agy", ["acp", "--disable-telemetry"])
+
+    for malformed in ('["acp", 1]', '["acp"', "acp 'unclosed"):
+        monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_ARGS", malformed)
+        with pytest.raises(ValueError):
+            parked._default_command()
+    monkeypatch.delenv("HERMES_ANTIGRAVITY_ACP_MCP_ARGS")
+    _bump_write(
+        cfg,
+        "plugins:\n  entries:\n    antigravity-acp-provider:\n      settings:\n"
+        "        acp_args: 7\n",
+    )
+    with pytest.raises(ValueError):
+        parked._default_command()

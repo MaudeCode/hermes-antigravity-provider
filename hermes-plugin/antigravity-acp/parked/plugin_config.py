@@ -24,11 +24,14 @@ single-owner implementation with zero additional Hermes Core imports.
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import shlex
+import shutil
 import stat
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -621,3 +624,105 @@ def collapse_effort_models() -> bool:
         "HERMES_ANTIGRAVITY_ACP_MCP_COLLAPSE_EFFORT_MODELS",
         default=True,
     )
+
+
+# ---- ACP launch target resolution (shared by both engines) -----------------------
+
+COMMAND_ENV_VARS = ("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", "HERMES_ANTIGRAVITY_ACP_COMMAND")
+ARGS_ENV_VARS = ("HERMES_ANTIGRAVITY_ACP_MCP_ARGS", "HERMES_ANTIGRAVITY_ACP_ARGS")
+PREFER_NATIVE_AGY_ENV = "HERMES_ANTIGRAVITY_ACP_PREFER_NATIVE_AGY_CLI"
+NATIVE_AGY_ARGS = ("acp",)
+_OFFICIAL_LAUNCHER_NAMES = frozenset({"antigravity-acp-official", "antigravity-acp-official.cmd"})
+
+
+def parse_launch_args(raw: Any) -> list[str]:
+    """Launcher arguments from a list, a JSON string array, or a shell-quoted string.
+
+    Malformed input raises ``ValueError`` so a bad override fails closed instead
+    of launching the server with arguments the operator did not write.
+    """
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        if not text.startswith("["):
+            return shlex.split(text)
+        raw = json.loads(text)
+    if not isinstance(raw, list) or not all(isinstance(arg, str) for arg in raw):
+        raise ValueError("ACP launcher arguments must be a list of strings")
+    return list(raw)
+
+
+def configured_command(source_env: Mapping[str, str] | None = None) -> str:
+    """Operator-configured launcher: ``*_MCP_COMMAND`` > ``*_COMMAND`` env > ``acp_command`` setting."""
+    env_view = source_env if source_env is not None else os.environ
+    for var in COMMAND_ENV_VARS:
+        value = str(env_view.get(var, "") or "").strip()
+        if value:
+            return value
+    cfg = get_setting("acp_command")
+    return cfg.strip() if isinstance(cfg, str) else ""
+
+
+def configured_args(source_env: Mapping[str, str] | None = None) -> list[str]:
+    """Operator-configured launcher arguments: ``*_MCP_ARGS`` > ``*_ARGS`` env > ``acp_args`` setting."""
+    env_view = source_env if source_env is not None else os.environ
+    for var in ARGS_ENV_VARS:
+        value = str(env_view.get(var, "") or "").strip()
+        if value:
+            return parse_launch_args(value)
+    cfg = get_setting("acp_args")
+    return [] if cfg is None else parse_launch_args(cfg)
+
+
+def _installed_executable(path: Path) -> str | None:
+    return str(path) if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def native_agy_command() -> str | None:
+    """Google's native ``agy`` CLI: the user local bin first, then PATH."""
+    name = "agy.exe" if os.name == "nt" else "agy"
+    return _installed_executable(Path.home() / ".local" / "bin" / name) or shutil.which("agy")
+
+
+def _launcher_installed(command: str) -> bool:
+    path = Path(command).expanduser()
+    if path.is_absolute() or len(path.parts) > 1:
+        return _installed_executable(path) is not None
+    return bool(_installed_executable(Path.home() / ".local" / "bin" / command) or shutil.which(command))
+
+
+def is_default_launcher(command: str) -> bool:
+    """True when ``command`` names the official managed launcher (the profile default)."""
+    return command.replace("\\", "/").rsplit("/", 1)[-1].lower() in _OFFICIAL_LAUNCHER_NAMES
+
+
+def resolve_launch(
+    command: str,
+    args: Sequence[str] = (),
+    *,
+    explicit: bool = False,
+    source_env: Mapping[str, str] | None = None,
+) -> tuple[str, list[str]]:
+    """Resolve the ACP launch ``(command, args)``.
+
+    Precedence: an ``explicit`` constructor command > the configured command
+    (env, then ``config.yaml``) with the configured arguments > a non-default
+    ``command`` with its own ``args`` > the default launcher.  The default is
+    the official managed launcher ``command`` names, except that the native
+    ``agy acp`` CLI replaces it when ``prefer_native_agy_cli`` is on or the
+    launcher is not installed.  Configured arguments follow either default.
+    """
+    if explicit and not is_default_launcher(command):
+        return command, list(args)
+    env_command = configured_command(source_env)
+    if env_command:
+        return env_command, configured_args(source_env)
+    if not is_default_launcher(command):
+        return command, list(args)
+    extra = configured_args(source_env)
+    agy = native_agy_command()
+    prefer = resolve_bool_flag("prefer_native_agy_cli", PREFER_NATIVE_AGY_ENV, source_env=source_env)
+    if agy and (prefer or not _launcher_installed(command)):
+        return agy, [*NATIVE_AGY_ARGS, *extra]
+    return command, extra or list(args)

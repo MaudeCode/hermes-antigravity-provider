@@ -24,6 +24,21 @@ python_dependencies: []
 # Optional operator settings exposed in Settings > Plugins and `hermes plugins config`.
 # Non-empty HERMES_ANTIGRAVITY_ACP_* environment variables keep precedence over these entries.
 config_schema:
+  acp_command:
+    type: str
+    default: ""
+    label: "ACP launcher command"
+    description: "Command that starts the ACP server (empty uses the managed antigravity-acp-official launcher). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_COMMAND or HERMES_ANTIGRAVITY_ACP_COMMAND."
+  acp_args:
+    type: str
+    default: ""
+    label: "ACP launcher arguments"
+    description: "Arguments for the ACP launcher as a JSON string array (for example [\"acp\"]) or a shell-quoted string; malformed values fail the launch. Overridden by HERMES_ANTIGRAVITY_ACP_MCP_ARGS or HERMES_ANTIGRAVITY_ACP_ARGS."
+  prefer_native_agy_cli:
+    type: bool
+    default: false
+    label: "Prefer native agy CLI"
+    description: "Start the default ACP server as `agy acp` from Google's native agy CLI (~/.local/bin/agy or PATH) instead of the pinned antigravity-acp-official launcher; without this, `agy acp` is used only when that launcher is not installed. An explicit launcher command always wins. Overridden by HERMES_ANTIGRAVITY_ACP_PREFER_NATIVE_AGY_CLI=1."
   thinking_level:
     type: str
     default: "auto"

@@ -11,12 +11,18 @@ the suite default. Tests that exercise the default policy explicitly remove
 or override this value (see ``tests/test_issue182_isolated_home_policy.py``);
 the ``XDG_STATE_HOME`` pin is a second hermeticity net for env builds that
 read a caller-supplied raw env without the key.
+
+The default launcher falls back to Google's native ``agy`` CLI when one is
+installed (``~/.local/bin`` or ``PATH``), so the runner's own ``agy`` is hidden
+too: tests that want one place a fake under their own ``HOME``.
 """
 
 from __future__ import annotations
 
 import contextlib
+import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -26,6 +32,9 @@ def _isolated_home_suite_opt_out(monkeypatch, tmp_path):
     """Opt every test out of the default isolated home unless it opts back in."""
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME", "0")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    path = os.environ.get("PATH", "").split(os.pathsep)
+    monkeypatch.setenv("PATH", os.pathsep.join(d for d in path if not (Path(d) / "agy").is_file()))
 
 
 @pytest.fixture(autouse=True)

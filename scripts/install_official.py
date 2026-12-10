@@ -13,6 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -134,6 +135,7 @@ def _write_launcher(
     target: Path,
     default_args: tuple[str, ...],
     prior_targets: tuple[Path, ...] = (),
+    is_owned: Callable[[str], bool] = lambda _existing: False,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     content, legacy = _launcher_variants(target, default_args)
@@ -152,7 +154,7 @@ def _write_launcher(
             # marked or legacy unmarked variant, targeting a version
             # directory that really exists under the selected prefix) is
             # ours and may be repointed. Anything else stays refused.
-            owned_prior = any(
+            owned_prior = is_owned(existing) or any(
                 existing in _launcher_variants(prior, default_args)
                 for prior in prior_targets
             )
@@ -268,8 +270,76 @@ def install(
         prior_targets=_prior_official_launcher_targets(
             prefix, runtime_prefix, version_dir, dist.executable
         ),
+        # Switching back from a managed native-agy launcher is a repoint, not a takeover.
+        is_owned=lambda existing: _native_agy_launcher_target(existing) is not None,
     )
     return {"version_dir": version_dir, "executable": executable, "launcher": launcher}
+
+
+NATIVE_AGY_ARGS = ("acp",)
+
+
+def _native_agy_launcher_target(text: str) -> Path | None:
+    """The agy target of a launcher ``install_native_agy`` wrote, proven by its exact bytes."""
+    if os.name == "nt":
+        match = re.search(r'^"([^"]+)" acp %\*$', text, re.MULTILINE)
+        target = match.group(1) if match else None
+    else:
+        match = re.search(r"^exec '((?:[^']|'\\'')*)' 'acp' \"\$@\"$", text, re.MULTILINE)
+        target = match.group(1).replace("'\\''", "'") if match else None
+    if target and text in _launcher_variants(Path(target), NATIVE_AGY_ARGS):
+        return Path(target)
+    return None
+
+
+def _default_native_agy() -> Path | None:
+    """Google's native ``agy`` CLI: the user local bin first, then PATH."""
+    local = Path.home() / ".local" / "bin" / ("agy.exe" if os.name == "nt" else "agy")
+    if local.is_file():
+        return local
+    found = shutil.which("agy")
+    return Path(found) if found else None
+
+
+def install_native_agy(
+    agy: Path | None = None,
+    prefix: Path | None = None,
+    bin_dir: Path | None = None,
+) -> dict[str, Path]:
+    """Point the managed launcher at the native ``agy acp`` CLI; nothing is downloaded.
+
+    The target path is kept unresolved so an ``agy`` self-update that repoints
+    its symlink keeps working.  A launcher this installer wrote for the pinned
+    official server may be repointed; any other existing launcher is refused.
+    """
+    prefix = (prefix or Path.home() / ".local" / "opt" / "antigravity-acp").expanduser().resolve()
+    bin_dir = (bin_dir or Path.home() / ".local" / "bin").expanduser().resolve()
+    launcher = bin_dir / _launcher_name()
+    target = agy if agy is not None else _default_native_agy()
+    if target is None:
+        raise RuntimeError("Native agy CLI not found in ~/.local/bin or PATH; pass --native-agy PATH")
+    target = Path(os.path.abspath(target.expanduser()))
+    if not target.is_file() or not os.access(target, os.X_OK):
+        raise RuntimeError(f"Native agy CLI {target} is not an executable file")
+    if os.path.abspath(launcher) == str(target):
+        raise RuntimeError("The native agy CLI cannot be the managed launcher itself")
+    owned: set[str] = set()
+    try:
+        dist = resolve_distribution()
+    except RuntimeError:
+        dist = None  # no pinned official server on this platform, so no launcher of ours to repoint
+    if dist is not None:
+        version_dir = prefix / VERSION
+        official = list(_prior_official_launcher_targets(prefix, None, version_dir, dist.executable))
+        if version_dir.is_dir() and not version_dir.is_symlink():
+            try:
+                official.append(_find_executable(version_dir, dist.executable))
+            except (OSError, RuntimeError):
+                pass
+        for executable in official:
+            owned.update(_launcher_variants(executable, dist.args))
+    _write_launcher(launcher, target, NATIVE_AGY_ARGS, is_owned=owned.__contains__)
+    return {"executable": target, "launcher": launcher}
 
 
 def status(
@@ -447,8 +517,23 @@ def main() -> int:
         help="Delete the pinned version directory and the managed launcher only; "
         "unmanaged launcher files are refused",
     )
+    parser.add_argument(
+        "--native-agy",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="PATH",
+        help="Point the managed launcher at Google's native agy CLI as `agy acp` instead of "
+        "installing the pinned server (PATH defaults to ~/.local/bin/agy, then agy on PATH)",
+    )
     args = parser.parse_args()
     try:
+        if args.native_agy is not None:
+            result = install_native_agy(
+                Path(args.native_agy) if args.native_agy else None, args.prefix, args.bin_dir
+            )
+            print(f"managed launcher now runs: {result['executable']} acp; no authentication was attempted")
+            return 0
         if args.status:
             result = status(args.prefix, args.bin_dir)
             print("official_server=" + ("installed" if result["server_installed"] else "missing"))

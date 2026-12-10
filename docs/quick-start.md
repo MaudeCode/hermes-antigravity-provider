@@ -141,6 +141,7 @@ python3 scripts/install_official.py            # pinned server + launcher
 python3 scripts/install_official.py --status
 python3 scripts/install_official.py --verify   # unauthenticated initialize probe
 python3 scripts/install_official.py --uninstall
+python3 scripts/install_official.py --native-agy [PATH]  # launcher runs `agy acp` (Google's native CLI)
 ```
 
 `--uninstall` deletes only the versioned directory and the managed launcher;

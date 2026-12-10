@@ -74,15 +74,12 @@ def _default_official_command() -> str:
 
 
 def _configured_command(source_env: Mapping[str, str] | None = None) -> str:
-    env_view = source_env if source_env is not None else os.environ
-    return (
-        str(env_view.get("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", "") or "").strip()
-        or str(env_view.get("HERMES_ANTIGRAVITY_ACP_COMMAND", "") or "").strip()
-    )
+    return _plugin_config.configured_command(source_env)
 
 
 def _default_command(source_env: Mapping[str, str] | None = None) -> tuple[str, list[str]]:
-    return (_configured_command(source_env) or _default_official_command()), []
+    """Launch target without a constructor override (env > config.yaml > default launcher)."""
+    return _plugin_config.resolve_launch(_default_official_command(), source_env=source_env)
 
 
 def _profile_raw_env() -> dict[str, str]:
@@ -272,10 +269,13 @@ class AntigravityAcpMcpClient:
                  acp_command: str | None = None, acp_args: list[str] | None = None, **_: Any) -> None:
         self.api_key = api_key or "antigravity-acp-mcp"
         self.base_url = base_url or ACP_MARKER_BASE_URL
-        default_cmd, default_args = _default_command()
-        self._command = acp_command or command or default_cmd
-        selected = acp_args if acp_args is not None else args
-        self._args = list(selected) if selected else default_args
+        self._explicit = bool(acp_command)
+        if acp_command or command:
+            self._command = acp_command or command or ""
+            selected = acp_args if acp_args is not None else args
+            self._args = list(selected) if selected else []
+        else:
+            self._command, self._args = _default_command()
         self._inflight: tuple[Conversation, threading.Event] | None = None
         self._inflight_lock = threading.Lock()
         self.is_closed = False
@@ -286,13 +286,15 @@ class AntigravityAcpMcpClient:
                                 reasoning_effort: Any = None, **_: Any) -> Any:
         messages = list(messages or [])
         raw_env = _profile_raw_env()
-        command = _configured_command(raw_env) or self._command
+        command, args = _plugin_config.resolve_launch(
+            self._command, self._args, explicit=self._explicit, source_env=raw_env
+        )
         raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
-            command=command, args=self._args, raw_env=raw_env
+            command=command, args=args, raw_env=raw_env
         )
         registry = _registry(
             command,
-            self._args,
+            args,
             owner_home=owner_home,
             isolated_home=isolated_home,
             base_env=child_env,

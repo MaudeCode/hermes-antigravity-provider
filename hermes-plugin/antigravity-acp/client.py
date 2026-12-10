@@ -980,9 +980,12 @@ class AntigravityACPClient:
         self.api_key = api_key or "antigravity-acp"
         self.base_url = base_url or ACP_MARKER_BASE_URL
         self._default_headers = dict(default_headers or {})
-        self._acp_command = acp_command or command or "antigravity-acp-official"
         selected_args = acp_args if acp_args is not None else args
-        self._acp_args = list(selected_args) if selected_args is not None else []
+        self._acp_command, self._acp_args = _plugin_config.resolve_launch(
+            acp_command or command or "antigravity-acp-official",
+            selected_args or (),
+            explicit=bool(acp_command),
+        )
         self._acp_cwd = _resolve_acp_working_directory(acp_cwd)
         if rate_limit_retries is None:
             resolved_retries = _plugin_config.resolve_int(

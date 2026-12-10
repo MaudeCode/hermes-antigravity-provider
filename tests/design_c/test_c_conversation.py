@@ -355,6 +355,43 @@ def test_facade_tool_calls_stream_and_cancel(tmp_path, monkeypatch):
     client.close()
 
 
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell stands in for the native agy binary")
+@pytest.mark.parametrize("args_env", ['["acp"]', "acp --disable-telemetry"])
+def test_facade_launches_configured_agy_command_with_configured_args(tmp_path, monkeypatch, args_env):
+    import shlex
+
+    import antigravity_acp_mcp.client as facade
+
+    argv_log = tmp_path / "argv.log"
+    behaviour = json.dumps({"script": [[{"text": "native"}]], "log": str(tmp_path / "agy.log")})
+    agy = tmp_path / "bin" / "agy"
+    agy.parent.mkdir()
+    agy.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(argv_log))}\n"
+        f"exec {shlex.quote(sys.executable)} {shlex.quote(FAKE)} {shlex.quote(behaviour)}\n",
+        encoding="utf-8",
+    )
+    agy.chmod(0o755)
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", str(agy))
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_ARGS", args_env)
+    mux_checks: list[tuple[str, list[str]]] = []
+    real_mux_check = facade._acp_launch_is_mux
+    monkeypatch.setattr(
+        facade, "_acp_launch_is_mux",
+        lambda command, args: mux_checks.append((command, list(args))) or real_mux_check(command, args),
+    )
+
+    client = AntigravityAcpMcpClient()
+    msgs = [SYS, {"role": "user", "content": "native agy turn " + tmp_path.name}]
+    assert client.chat.completions.create(model="m", messages=msgs, tools=TOOLS).choices[0].message.content == "native"
+
+    expected = ["acp"] if args_env.startswith("[") else ["acp", "--disable-telemetry"]
+    assert argv_log.read_text(encoding="utf-8").splitlines() == expected
+    assert (str(agy), expected) in mux_checks
+    assert any(key[2:] == (str(agy), tuple(expected)) for key in facade._registries)
+    client.close()
+
 def test_cancel_before_run_starts(tmp_path):
     conv, log = make_conv(tmp_path, [[{"text": "never"}]])
     try:

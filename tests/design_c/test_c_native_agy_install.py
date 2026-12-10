@@ -143,9 +143,9 @@ def test_platform_key_refuses_an_unpublished_platform(installer):
         installer.platform_key("FreeBSD", "x86_64", musl=False)
 
 
-@pytest.mark.parametrize(("name", "payload"), [("agy.tar.gz", ARCHIVE), ("antigravity", AGY)])
-def test_ensure_installs_the_verified_binary_once(installer, origin, tmp_path, name, payload):
-    manifest = origin.publish(payload, name=name)
+@pytest.mark.parametrize("name", ["agy.tar.gz", "antigravity"])  # archive, flat binary
+def test_ensure_installs_the_verified_binary_once(installer, origin, tmp_path, name):
+    manifest = origin.publish(ARCHIVE if name.endswith(".tar.gz") else AGY, name=name)
     target_dir = tmp_path / "bin"
 
     agy = installer.ensure_native_agy_installed(tmp_path / "hermes", target_dir=target_dir, manifest_url=manifest)

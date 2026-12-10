@@ -89,7 +89,7 @@ from .session import AcpSession, new_session, resume_session, switch_model
 logger = logging.getLogger(__name__)
 
 STEP_DEADLINE_SECONDS = 300.0  # per model step (no ACP activity); covers long xhigh thinking steps (< 900s watchdog)
-COLLECT_WINDOW_SECONDS = 0.3  # gather near-simultaneous tools/call into one tool_calls (agy is sequential: S1b)
+COLLECT_WINDOW_SECONDS = 0.05  # gather near-simultaneous tools/call into one tool_calls (agy is sequential: S1b)
 IDLE_TTL_SECONDS = 1800.0  # an idle conversation's warm agy child is reaped after this
 MAX_IDLE_WARM = 4  # process-wide cap on idle conversations that still hold a warm agy child (LRU beyond it)
 # agy_acp_server 1.5.2 spawns a localharness_external (~180 MiB) per session/new and session/close does not reap it.
@@ -98,6 +98,7 @@ MAX_SESSIONS_PER_CONN = 3
 DEFAULT_MAX_FAILOVERS = 1
 STEP_DEADLINE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS"
 IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
+COLLECT_WINDOW_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
 MAX_SESSIONS_PER_CONN_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
 MAX_FAILOVERS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_FAILOVERS"
@@ -1383,7 +1384,7 @@ class Conversation:
     def __init__(self, key: str, spawn: Callable[..., AcpConnection], *, stateless: bool = False,
                  step_deadline: float | None = None, call_deadline: float = DEFAULT_DEADLINE_SECONDS,
                  terminal_tools: frozenset[str] = frozenset(),
-                 collect_window: float = COLLECT_WINDOW_SECONDS,
+                 collect_window: float | None = None,
                  max_failovers: int | None = None, failover_deadline: float | None = None,
                  initial_conn: AcpConnection | None = None, cwd: str | None = None, owns_cwd: bool = False,
                  fence: str | None = None, max_sessions_per_conn: int | None = None,
@@ -1409,7 +1410,7 @@ class Conversation:
         self._step_deadline_override = float(step_deadline) if step_deadline is not None else None
         self.call_deadline = call_deadline
         self.terminal_tools = frozenset(terminal_tools)
-        self.collect_window = max(0.0, float(collect_window))
+        self._collect_window_override = max(0.0, float(collect_window)) if collect_window is not None else None
         # Issue #116 bounded in-turn account failover (see run()).  The cap is
         # a hard contract: a mux pool is small and every failover is a full
         # replay (fresh spawn, prompt-cache miss, re-armed duplicate-tool guard).
@@ -2105,6 +2106,15 @@ class Conversation:
         self._step_deadline_override = float(value) if value is not None else None
 
     @property
+    def collect_window(self) -> float:
+        if self._collect_window_override is not None:
+            return self._collect_window_override
+        return _plugin_config.resolve_float(
+            "collect_window_seconds", COLLECT_WINDOW_ENV, COLLECT_WINDOW_SECONDS, minimum=0.0,
+            source_env=self._env_source,
+        )
+
+    @property
     def max_failovers(self) -> int:
         if self._max_failovers_override is not None:
             return self._max_failovers_override
@@ -2575,9 +2585,11 @@ class Conversation:
             if kind == "call":
                 calls = [payload] if payload.state == "parked" else []
                 until = time.monotonic() + self.collect_window
-                while (left := until - time.monotonic()) > 0:
+                while True:
+                    # Past the window (or a zero window): take only what is already queued, never block.
+                    left = until - time.monotonic()
                     try:
-                        g2, k2, p2 = self.events.get(timeout=left)
+                        g2, k2, p2 = self.events.get(timeout=left) if left > 0 else self.events.get_nowait()
                     except queue.Empty:
                         break
                     if g2 == gen and k2 == "call":

@@ -73,6 +73,7 @@ EXPECTED_CONFIG_SCHEMA_TYPES = {
     "parked_resume_ttl_seconds": "float",
     "max_sessions_per_conn": "int",
     "step_deadline_seconds": "float",
+    "collect_window_seconds": "float",
     "initialize_timeout_seconds": "float",
     "discovery_ttl_seconds": "float",
     "max_failovers": "int",

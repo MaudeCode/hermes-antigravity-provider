@@ -65,6 +65,11 @@ config_schema:
     default: 300.0
     label: "Parked step deadline (seconds)"
     description: "Seconds without ACP activity before a Parked-MCP model step times out (minimum 1). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS."
+  collect_window_seconds:
+    type: float
+    default: 0.05
+    label: "Parked tool-call collect window (seconds)"
+    description: "Seconds a Parked-MCP turn waits after a tool call to batch near-simultaneous calls (minimum 0; 0 hands calls out immediately). Overridden by HERMES_ANTIGRAVITY_ACP_MCP_COLLECT_WINDOW_SECONDS."
   initialize_timeout_seconds:
     type: float
     default: 60.0

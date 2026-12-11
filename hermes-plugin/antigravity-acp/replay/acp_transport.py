@@ -51,6 +51,7 @@ from ..parked.usage_contract import nonnegative_usage_number, usage_update_valid
 from ..process_teardown import (
     proc_dead_unreaped,
     proc_exit_status_unreaped,
+    terminate_aborted_spawn,
 )
 from ..request_trace import silence_seconds
 from .model_surface import (
@@ -2149,10 +2150,10 @@ def spawn_acp_process(
             containment.abort()
         raise
     if containment is not None and not containment.confirm():
-        with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            proc.wait(timeout=5.0)
+        terminate_aborted_spawn(
+            proc,
+            session_leader=bool(popen_kwargs.get("start_new_session")),
+        )
         containment.abort()
         containment = None
         popen_kwargs.pop("pass_fds", None)

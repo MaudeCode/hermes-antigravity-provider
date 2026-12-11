@@ -234,6 +234,11 @@ def test_cgroup_containment_hook_dispatches_and_falls_back(tmp_path, monkeypatch
 
         def wrap_argv(self, argv):
             events.append(("wrap", list(argv)))
+            if not self._ok:
+                # Match the real trampoline's join/exec-failure contract: never
+                # exec the wrapped fixture (which would write into sdir and race
+                # the fallback launch's PID files).
+                return [sys.executable, "-c", "import sys; sys.exit(87)"]
             return list(argv)
 
         def pass_fds(self):
@@ -279,6 +284,7 @@ def test_cgroup_containment_hook_dispatches_and_falls_back(tmp_path, monkeypatch
         try:
             conn.start()
             pids = h._tree_pids(sdir)
+            assert pids[0] == conn._proc.pid
             if name == "cg_waitid_fb":
                 with pytest.raises(AcpProcessExit) as exc_info:
                     conn.initialize(timeout=6.0)
@@ -296,6 +302,57 @@ def test_cgroup_containment_hook_dispatches_and_falls_back(tmp_path, monkeypatch
             with contextlib.suppress(Exception):
                 conn.close()
             h._cleanup_state(sdir, pids, conn._proc)
+
+
+def test_containment_confirm_failure_sweeps_aborted_process_tree(tmp_path, monkeypatch):
+    import antigravity_acp_mcp.acp_connection as mod
+
+    h = tree_helpers()
+    aborted_dir, _, aborted_cmd, aborted_args = h._write_fixture(tmp_path, "aborted_tree", {})
+    fallback_dir, _, fallback_cmd, fallback_args = h._write_fixture(tmp_path, "fallback_tree", {})
+    cwd = tmp_path / "cwd_abort_tree"
+    cwd.mkdir()
+
+    class _SlowFailingContainment:
+        def wrap_argv(self, argv):
+            return [aborted_cmd, *aborted_args]
+
+        def pass_fds(self):
+            return ()
+
+        def confirm(self):
+            # Hold until the aborted launch has spawned its full descendant tree
+            # (wrapper -> child -> grandchild) before failing confirmation.
+            assert h._wait_until(lambda: (aborted_dir / "grandchild.pid").is_file(), timeout=10.0)
+            return False
+
+        def abort(self):
+            # Simulate a failed/unavailable cgroup.kill sweep: the process-tree
+            # teardown on the aborted spawn itself must still reap descendants.
+            pass
+
+    monkeypatch.setattr(
+        mod._cgroup_containment.Containment,
+        "begin",
+        classmethod(lambda cls: _SlowFailingContainment()),
+    )
+    conn = AcpConnection(fallback_cmd, fallback_args, str(cwd))
+    aborted_pids: list[int] = []
+    fallback_pids: list[int] = []
+    try:
+        conn.start()
+        aborted_pids = h._tree_pids(aborted_dir)
+        fallback_pids = h._tree_pids(fallback_dir)
+        assert fallback_pids[0] == conn._proc.pid
+        assert h._wait_until(lambda: all(not h._pid_alive(p) for p in aborted_pids), timeout=5.0)
+        conn.initialize(timeout=15)
+        assert conn.close() is True
+        assert h._wait_until(lambda: all(not h._pid_alive(p) for p in fallback_pids), timeout=5.0)
+    finally:
+        with contextlib.suppress(Exception):
+            conn.close()
+        h._cleanup_state(aborted_dir, aborted_pids)
+        h._cleanup_state(fallback_dir, fallback_pids, conn._proc)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX stdout-close behavior")

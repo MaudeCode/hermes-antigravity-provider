@@ -36,6 +36,7 @@ from .conversation import (
     ProviderError,
     Registry,
     default_max_failovers,
+    standby_target,
 )
 from .session import NATIVE_TOOLS
 from .usage_store import parked_state_path
@@ -108,6 +109,13 @@ def _auto_install_native_agy(source_env: Mapping[str, str]) -> bool:
     )
 
 
+def _installs_native_agy(resolved_command: str, source_env: Mapping[str, str]) -> bool:
+    """True when a turn launching *resolved_command* first installs native ``agy`` (HAP-11)."""
+    if not _plugin_config.native_agy_missing(resolved_command, source_env) or not _auto_install_native_agy(source_env):
+        return False
+    return not (_native_agy_install_failed and _plugin_config.launcher_installed(resolved_command))
+
+
 def _resolve_launch_installing_agy(
     command: str, args: Sequence[str], *, explicit: bool, source_env: Mapping[str, str]
 ) -> tuple[str, list[str]]:
@@ -115,11 +123,9 @@ def _resolve_launch_installing_agy(
     missing.  A failed install falls back to the pinned launcher when that is installed; otherwise the turn fails."""
     global _native_agy_install_failed
     resolved = _plugin_config.resolve_launch(command, args, explicit=explicit, source_env=source_env)
-    if not _plugin_config.native_agy_missing(resolved[0], source_env) or not _auto_install_native_agy(source_env):
+    if not _installs_native_agy(resolved[0], source_env):
         return resolved
     fallback = _plugin_config.launcher_installed(resolved[0])
-    if fallback and _native_agy_install_failed:
-        return resolved
     try:
         _native_agy_installer.ensure_native_agy_installed(get_hermes_home(), source_env=source_env)
     except Exception as exc:  # noqa: BLE001 - any install failure falls back or fails the turn
@@ -362,6 +368,48 @@ def _registry(
         return reg
 
 
+def _turn_registry(command: str, args: Sequence[str], raw_env: Mapping[str, str]) -> tuple[Registry, dict[str, str]]:
+    """The registry a turn of the resolved launch opens, and the turn's profile env.
+
+    Shared by turns and :func:`prewarm_standby`, so a pre-warmed standby sits under the exact key
+    the first turn looks up.
+    """
+    raw_env, owner_home, isolated_home, child_env = _capture_turn_env(command=command, args=args, raw_env=raw_env)
+    # The registry key and resume scope include these effective args.
+    args = _with_native_agy_profile(
+        command, args, Path(owner_home) if owner_home else get_hermes_home(),
+        isolated_home=isolated_home, child_env=child_env,
+    )
+    registry = _registry(
+        command, args, owner_home=owner_home, isolated_home=isolated_home, base_env=child_env, source_env=raw_env
+    )
+    return registry, raw_env
+
+
+def prewarm_standby(
+    command: str, args: Sequence[str], *, explicit: bool = False, raw_env: Mapping[str, str] | None = None
+) -> None:
+    """HAP-13: start warming the standby child the first turn of this launch adopts, without blocking.
+
+    No registry, child, or native ``agy`` install (HAP-11) when pre-warming cannot apply: a mux launch,
+    a launcher that is not installed (or that the first turn replaces by installing ``agy``), or a zero
+    standby target. Never raises.
+    """
+    try:
+        env = dict(raw_env) if raw_env is not None else _profile_raw_env()
+        command, launch_args = _plugin_config.resolve_launch(command, args, explicit=explicit, source_env=env)
+        if (
+            _acp_launch_is_mux(command, launch_args)
+            or not _plugin_config.launcher_installed(command)
+            or _installs_native_agy(command, env)
+            or standby_target(env) <= 0
+        ):
+            return
+        _turn_registry(command, launch_args, env)[0].schedule_prewarm()
+    except Exception as exc:  # noqa: BLE001 - pre-warming is best effort; the first turn spawns cold
+        logger.warning("acp-mcp: standby pre-warm skipped: %s: %s", type(exc).__name__, exc)
+
+
 @atexit.register
 def _shutdown_all() -> None:
     with _registries_lock:
@@ -540,22 +588,7 @@ class AntigravityAcpMcpClient:
         command, args = _resolve_launch_installing_agy(
             self._command, self._args, explicit=self._explicit, source_env=raw_env
         )
-        raw_env, owner_home, isolated_home, child_env = _capture_turn_env(
-            command=command, args=args, raw_env=raw_env
-        )
-        # The registry key and resume scope include these effective args.
-        args = _with_native_agy_profile(
-            command, args, Path(owner_home) if owner_home else get_hermes_home(),
-            isolated_home=isolated_home, child_env=child_env,
-        )
-        registry = _registry(
-            command,
-            args,
-            owner_home=owner_home,
-            isolated_home=isolated_home,
-            base_env=child_env,
-            source_env=raw_env,
-        )
+        registry, raw_env = _turn_registry(command, args, raw_env)
         key = _conversation_affinity(messages, os.getcwd())
         thinking = thinking_level(reasoning_effort, raw_env)
         conv = registry.get(key)

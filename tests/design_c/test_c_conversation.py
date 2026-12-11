@@ -11,6 +11,7 @@ import threading
 import subprocess
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -387,10 +388,12 @@ def test_facade_launches_configured_agy_command_with_configured_args(tmp_path, m
     assert client.chat.completions.create(model="m", messages=msgs, tools=TOOLS).choices[0].message.content == "native"
 
     configured = ["acp"] if args_env.startswith("[") else ["acp", "--disable-telemetry"]
-    profile = tmp_path / "hermes-home" / "cache" / "agy-parked-profile"  # HAP-9 isolation flags follow
+    argv = argv_log.read_text(encoding="utf-8").splitlines()
+    profile = Path(argv[argv.index("--gemini-dir") + 1])  # HAP-9 isolation flags follow
+    assert profile.parent == tmp_path / "hermes-home" / "cache" / "agy-parked-profile"  # per turn home (HAP-14)
     expected = [*configured, "--include-default-customizations=false", "--gemini-dir", str(profile),
                 "--agent", "hermes-parked"]
-    assert argv_log.read_text(encoding="utf-8").splitlines() == expected
+    assert argv == expected
     assert (str(agy), configured) in mux_checks
     assert any(key[2:] == (str(agy), tuple(expected)) for key in facade._registries)
     client.close()

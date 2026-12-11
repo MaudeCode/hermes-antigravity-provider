@@ -110,3 +110,11 @@ def test_scanner_still_reports_secret_rules_line_locally():
     assert audit.scan_text("intro line\n" + synthetic + "\noutro line") == ["bearer_token"]
     assert audit.scan_text("https://accounts.google.com/o/oauth2/v2/auth?client_id=" + ("x" * 40)) == ["oauth_url"]
     assert audit.scan_text("nothing to see: docs, registry, YOUR_API_KEY") == []
+
+
+def test_provider_tree_rejects_hermes_hardcoded_secret_shape():
+    path = "hermes-plugin/antigravity-acp/parked/client.py"
+    flagged = "NATIVE_AGY_" + "TOKEN = \"antigravity-oauth-token\""
+    assert audit._public_surface_findings(path, flagged) == ["hermes_hardcoded_secret"]
+    assert audit._public_surface_findings(path, 'NATIVE_AGY_LOGIN_FILE = "antigravity-oauth-token"') == []
+    assert audit._public_surface_findings(path, 'TOKEN_ENV = "ANTIGRAVITY_OAUTH_TOKEN"') == []

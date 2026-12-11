@@ -132,19 +132,45 @@ def _resolve_launch_installing_agy(
 
 
 NATIVE_AGY_AGENT = "hermes-parked"
+NATIVE_AGY_APP_DATA = "antigravity-cli"  # agy's default relative --app-data-dir, resolved under --gemini-dir
+NATIVE_AGY_TOKEN = "antigravity-oauth-token"
 
 
-def ensure_native_agy_parked_profile(hermes_home: str | os.PathLike[str]) -> Path:
+def _link_native_agy_app_data(profile: Path, app_data_home: Path) -> None:
+    """HAP-14: point the profile's ``antigravity-cli`` at the turn home's, where ``agy login`` stores its token."""
+    source = app_data_home / ".gemini" / NATIVE_AGY_APP_DATA
+    link = profile / NATIVE_AGY_APP_DATA
+    try:
+        source.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if link.is_symlink():
+            if link.resolve() == source.resolve():
+                return
+            link.unlink()
+        elif link.is_dir():
+            if (link / NATIVE_AGY_TOKEN).exists():
+                return  # someone logged into the profile directly: never delete those credentials
+            shutil.rmtree(link)
+        os.symlink(source, link, target_is_directory=True)
+    except OSError as exc:
+        logger.warning("could not link %s to the agy login store %s (%s); agy may ask to log in", link, source, exc)
+
+
+def ensure_native_agy_parked_profile(
+    hermes_home: str | os.PathLike[str], *, app_data_home: str | os.PathLike[str] | None = None
+) -> Path:
     """Write (only when missing or stale) the private ``--gemini-dir`` whose agent disables every native tool.
 
     HAP-9: native ``agy acp`` 1.5.26 ignores ``_meta.antigravity.disabledTools`` and, by default, loads
     ``~/.gemini`` skills that call native tools on turn 1; this agent profile is what it does honour.
+    With *app_data_home*, the profile also shares that home's ``agy`` login (HAP-14).
     """
     profile = Path(hermes_home) / "cache" / "agy-parked-profile"
     agents = profile / "agents"
     agents.mkdir(parents=True, exist_ok=True)
     profile.chmod(0o700)
     agents.chmod(0o700)
+    if app_data_home is not None:
+        _link_native_agy_app_data(profile, Path(app_data_home))
     agent = agents / f"{NATIVE_AGY_AGENT}.md"
     text = "".join([
         f"---\nname: {NATIVE_AGY_AGENT}\ndescription: Hermes Parked-MCP agent (native tools disabled)\n",
@@ -171,7 +197,9 @@ def _has_flag(args: Sequence[str], name: str) -> bool:
     return any(arg.lstrip("-").split("=", 1)[0] == name for arg in args if arg.startswith("-"))
 
 
-def _with_native_agy_profile(command: str, args: Sequence[str], hermes_home: Path) -> list[str]:
+def _with_native_agy_profile(
+    command: str, args: Sequence[str], hermes_home: Path, *, isolated_home: str, child_env: Mapping[str, str]
+) -> list[str]:
     """Append the isolation flags native ``agy acp`` is missing; flags the operator set win."""
     if not _plugin_config.launches_native_agy_acp(command, args):
         return list(args)
@@ -179,7 +207,8 @@ def _with_native_agy_profile(command: str, args: Sequence[str], hermes_home: Pat
     if not _has_flag(args, "include-default-customizations"):
         added.append("--include-default-customizations=false")
     if not _has_flag(args, "gemini-dir"):
-        added += ["--gemini-dir", str(ensure_native_agy_parked_profile(hermes_home))]
+        turn_home = isolated_home or child_env.get("HOME") or str(Path.home())
+        added += ["--gemini-dir", str(ensure_native_agy_parked_profile(hermes_home, app_data_home=turn_home))]
     if not _has_flag(args, "agent"):
         added += ["--agent", NATIVE_AGY_AGENT]
     return [*args, *added]
@@ -512,7 +541,10 @@ class AntigravityAcpMcpClient:
             command=command, args=args, raw_env=raw_env
         )
         # The registry key and resume scope include these effective args.
-        args = _with_native_agy_profile(command, args, Path(owner_home) if owner_home else get_hermes_home())
+        args = _with_native_agy_profile(
+            command, args, Path(owner_home) if owner_home else get_hermes_home(),
+            isolated_home=isolated_home, child_env=child_env,
+        )
         registry = _registry(
             command,
             args,

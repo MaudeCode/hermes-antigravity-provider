@@ -738,3 +738,37 @@ def test_parked_turn_isolates_native_agy_acp_with_the_parked_profile(
     want = [str(profile) if arg == "<profile>" else arg for arg in added]
     assert launched == [(command, [*args, *want])]  # the registry key and resume scope see these args
     assert (profile / "agents" / "hermes-parked.md").is_file() == ("--gemini-dir" in added)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+def test_parked_turn_points_the_profile_login_store_at_the_turn_home(monkeypatch, tmp_path) -> None:
+    """HAP-14: agy resolves its relative ``antigravity-cli`` app-data dir under ``--gemini-dir``."""
+    home = (tmp_path / "hermes").resolve()
+    _clear_acp_env(monkeypatch)
+    _load_standalone_parked(monkeypatch, home)
+    parked = importlib.import_module("antigravity_acp_mcp.client")
+    user_home = (tmp_path / "user").resolve()
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: user_home))
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    isolated_home = (tmp_path / "isolated").resolve()
+    isolated_home.mkdir()
+
+    def launch() -> None:
+        def capture(*_args, **_kwargs):
+            raise _Launched
+
+        monkeypatch.setattr(parked, "_registry", capture)
+        client = parked.AntigravityAcpMcpClient(acp_command=command, acp_args=["acp"])
+        with pytest.raises(_Launched):
+            client._create_chat_completion(model="m", messages=[{"role": "user", "content": "hi"}])
+
+    command = _fake_executable(user_home / ".local" / "bin" / "agy")
+    link = home / "cache" / "agy-parked-profile" / "antigravity-cli"
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME", "0")
+    launch()
+    assert link.is_symlink() and link.resolve() == user_home / ".gemini" / "antigravity-cli"
+
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME", str(isolated_home))
+    launch()  # turning isolation on retargets the link and never leaves it on the host home
+    assert link.is_symlink() and link.resolve() == isolated_home / ".gemini" / "antigravity-cli"

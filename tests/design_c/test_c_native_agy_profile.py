@@ -43,3 +43,36 @@ def test_parked_profile_disables_every_native_tool_privately_and_is_reused(tmp_p
     ensure_native_agy_parked_profile(tmp_path)
     assert [line[4:] for line in _frontmatter(agent) if line.startswith("  - ")] == NATIVE_TOOLS
     assert sorted(p.name for p in agent.parent.iterdir()) == ["hermes-parked.md"]  # no temp file left behind
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
+@pytest.mark.parametrize("logged_in", [False, True])
+def test_parked_profile_upgrades_an_empty_login_store_but_keeps_one_with_a_token(tmp_path, logged_in):
+    """HAP-14: pre-fix installs left an empty ``antigravity-cli`` dir that agy read instead of the login."""
+    stale = tmp_path / "cache" / "agy-parked-profile" / "antigravity-cli"
+    stale.mkdir(parents=True)
+    if logged_in:
+        (stale / "antigravity-oauth-token").write_text("token", encoding="utf-8")
+    home = tmp_path / "home"
+
+    profile = ensure_native_agy_parked_profile(tmp_path, app_data_home=home)
+
+    link = profile / "antigravity-cli"
+    assert link.is_symlink() != logged_in
+    if logged_in:
+        assert (link / "antigravity-oauth-token").read_text(encoding="utf-8") == "token"
+    else:
+        assert link.resolve() == (home / ".gemini" / "antigravity-cli").resolve()
+
+
+def test_parked_profile_still_launches_when_symlinks_are_refused(tmp_path, monkeypatch, caplog):
+    def refuse(*_args, **_kwargs):
+        raise OSError("symbolic link privilege not held")
+
+    monkeypatch.setattr(os, "symlink", refuse)
+
+    profile = ensure_native_agy_parked_profile(tmp_path, app_data_home=tmp_path / "home")
+
+    assert (profile / "agents" / "hermes-parked.md").is_file()
+    assert not (profile / "antigravity-cli").exists()
+    assert "symbolic link privilege not held" in caplog.text

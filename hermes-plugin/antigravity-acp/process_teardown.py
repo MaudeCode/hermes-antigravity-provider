@@ -201,6 +201,10 @@ def _sweep_group(
     unreaped zombie would otherwise keep the group permanently non-empty.
     Returns True only when the group was observed empty.
     """
+    with contextlib.suppress(Exception):
+        proc.poll()
+    if not _group_has_members(pgid):
+        return True
     deadline = time.monotonic() + grace
     while time.monotonic() < deadline:
         with contextlib.suppress(Exception):
@@ -354,6 +358,30 @@ def terminate_process_tree(
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=term_timeout)
     return _sweep_group(pgid, proc, grace=sweep_grace, timeout=sweep_timeout)
+
+
+def terminate_aborted_spawn(
+    proc: subprocess.Popen,
+    *,
+    session_leader: bool = False,
+    kill_timeout: float = _KILL_TIMEOUT_SECONDS,
+) -> bool | None:
+    """Kill, reap, sweep, and close stdio pipes for a spawn whose startup handshake failed."""
+    try:
+        return terminate_process_tree(
+            proc,
+            graceful_stdin=False,
+            term_timeout=0.0,
+            kill_timeout=kill_timeout,
+            sweep_grace=0.0,
+            sweep_timeout=kill_timeout,
+            session_leader=session_leader,
+        )
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
 
 
 _CONTAINMENT_EMPTY_TIMEOUT_SECONDS = 5.0

@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import importlib
+import json
 import os
+import sys
 import threading
+import types
 
 import pytest
 
 import antigravity_acp_mcp.client as facade
 
+from ._support import FAKE_AGY
+
+IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
 MAX_IDLE_WARM_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_IDLE_WARM"
 PREWARM_STANDBY_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_PREWARM_STANDBY_COUNT"
+MODELS = [{"modelId": "fake-model-a"}]
 
 
 class FakeConn:
@@ -142,3 +150,113 @@ def test_idle_reaper_drains_an_idle_registry_to_zero_children_until_traffic_retu
         assert [background for background, _ in spawns[spawned:]] == [False, True]
     finally:
         reg.close_all()
+
+
+@pytest.fixture
+def entry(monkeypatch):
+    """HAP-13: the parked profile module over an empty registry table; returns (module, registered profiles)."""
+    registered: list = []
+
+    class StubProfile:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    providers = types.ModuleType("providers")
+    providers.register_provider = registered.append
+    base = types.ModuleType("providers.base")
+    base.ProviderProfile = StubProfile
+    monkeypatch.setitem(sys.modules, "providers", providers)
+    monkeypatch.setitem(sys.modules, "providers.base", base)
+    monkeypatch.delitem(sys.modules, "antigravity_acp_mcp._plugin_entry", raising=False)
+    monkeypatch.setattr(facade, "_registries", {})
+    monkeypatch.setattr(facade, "_registry_env_states", {})
+    for var in ("HERMES_ANTIGRAVITY_ACP_MCP_COMMAND", "HERMES_ANTIGRAVITY_ACP_COMMAND", "HERMES_ANTIGRAVITY_ACP_ARGS"):
+        monkeypatch.delenv(var, raising=False)
+    return importlib.import_module("antigravity_acp_mcp._plugin_entry"), registered
+
+
+def _profile(entry, command=sys.executable):
+    module, _ = entry
+    return module.AntigravityAcpMcpProfile(name="antigravity-acp", base_url="acp://antigravity", process_command=command,
+                                           process_args=(FAKE_AGY, json.dumps({"available_models": MODELS})))
+
+
+class _Opened(Exception):
+    pass
+
+
+def _first_turn_registry(monkeypatch, client):
+    """The registry the client's first turn opens; the turn stops right there."""
+    opened = []
+    real = facade._registry
+
+    def capture(*args, **kwargs):
+        opened.append(real(*args, **kwargs))
+        raise _Opened
+
+    monkeypatch.setattr(facade, "_registry", capture)
+    with pytest.raises(_Opened):
+        client._create_chat_completion(model="fake-model-a", messages=[{"role": "user", "content": "hi"}])
+    return opened[0]
+
+
+@pytest.mark.parametrize("entry_point", ["discover_models", "create_client"])
+def test_profile_entry_points_prewarm_the_standby_the_first_turn_adopts(spawns, entry, monkeypatch, entry_point):
+    profile = _profile(entry)
+    if entry_point == "discover_models":
+        assert profile.discover_models() == [{"id": "fake-model-a"}]  # the live probe proves the launcher works
+        client = facade.AntigravityAcpMcpClient(command=profile.process_command, args=list(profile.process_args))
+    else:
+        client = profile.create_client()
+    assert len(facade._registries) == 1, "no standby is warming before the first turn"
+    (reg,) = facade._registries.values()
+    _drain(reg)
+    assert _first_turn_registry(monkeypatch, client) is reg  # the very key _create_chat_completion opens
+    conn = reg.get("first-chat")._connection()
+    assert conn is spawns[0][1] and all(background for background, _ in spawns)  # zero cold spawn
+
+
+@pytest.mark.parametrize(
+    ("command", "env"),
+    [
+        (None, {PREWARM_STANDBY_ENV: "0"}),
+        (None, {IDLE_TTL_ENV: "0"}),
+        (None, {MAX_IDLE_WARM_ENV: "0"}),
+        ("antigravity-acp-mux", {}),  # installed, but mux lanes bind their affinity at spawn time
+        ("missing-agy", {}),
+    ],
+    ids=["standby-count-0", "idle-ttl-0", "max-idle-warm-0", "mux", "missing-binary"],
+)
+def test_entry_points_warm_nothing_when_prewarm_cannot_apply(spawns, entry, monkeypatch, tmp_path, command, env):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    if command is not None:
+        launcher = tmp_path / command
+        if command != "missing-agy":
+            launcher.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            launcher.chmod(0o755)
+        command = str(launcher)
+    profile = _profile(entry, command or sys.executable)
+    assert isinstance(profile.create_client(), facade.AntigravityAcpMcpClient)
+    if command is None:
+        assert profile.discover_models() == [{"id": "fake-model-a"}]
+    assert facade._registries == {} and spawns == []
+
+
+def test_a_failing_launch_resolution_never_breaks_the_entry_points(spawns, entry, monkeypatch):
+    profile = _profile(entry)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("broken profile policy")
+
+    monkeypatch.setattr(facade._plugin_config, "resolve_launch", broken)
+    assert isinstance(profile.create_client(), facade.AntigravityAcpMcpClient)
+    assert profile.discover_models() is None  # discovery already fails closed on its own
+    assert facade._registries == {} and spawns == []
+
+
+def test_import_registration_and_direct_client_construction_warm_nothing(spawns, entry):
+    module, registered = entry
+    module.register_parked_profiles(stored_process_command=sys.executable, stored_process_args=(FAKE_AGY, "{}"))
+    facade.AntigravityAcpMcpClient(acp_command=sys.executable, acp_args=[FAKE_AGY, "{}"])
+    assert len(registered) == 1 and facade._registries == {} and spawns == []

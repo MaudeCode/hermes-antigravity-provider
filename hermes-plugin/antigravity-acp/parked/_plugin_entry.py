@@ -24,7 +24,13 @@ from providers import register_provider
 from providers.base import ProviderProfile
 
 from . import plugin_config as _plugin_config
-from .client import _capture_turn_env, _configured_command, _default_official_command, _profile_raw_env
+from .client import (
+    _capture_turn_env,
+    _configured_command,
+    _default_official_command,
+    _profile_raw_env,
+    prewarm_standby,
+)
 
 _DISCOVERY_TTL_DEFAULT_SECONDS = 600.0
 _DISCOVERY_TTL_MAX_SECONDS = 86400.0
@@ -130,7 +136,10 @@ class AntigravityAcpMcpProfile(ProviderProfile):
             client_kwargs["args"] = list(self.process_args)
         if not client_kwargs.get("base_url"):
             client_kwargs["base_url"] = self.base_url
-        return AntigravityAcpMcpClient(**client_kwargs)
+        client = AntigravityAcpMcpClient(**client_kwargs)
+        # HAP-13: warm the first turn's child while Hermes loads tools, skills, and memory.
+        prewarm_standby(client._command, client._args, explicit=client._explicit)
+        return client
 
     def discover_models(self, **kwargs: Any) -> list[dict[str, Any]] | None:
         """The bound account's live ``models.availableModels`` from one ``session/new`` — no inference.
@@ -209,6 +218,8 @@ class AntigravityAcpMcpProfile(ProviderProfile):
             return None
         with cache_lock:
             cache_map[cache_key] = (time.monotonic() + _discovery_ttl(raw_env), list(rows))
+        # HAP-13: the launcher just answered, so warm the first chat's child now.
+        prewarm_standby(self.process_command, self.process_args, raw_env=raw_env)
         return rows
 
     def fetch_models(self, *, api_key: str | None = None, base_url: str | None = None,

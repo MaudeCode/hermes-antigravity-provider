@@ -2875,6 +2875,30 @@ class _Standby:
         return self.conn.exited or now - self.created_at >= ttl
 
 
+def idle_limits(env_source: Mapping[str, str] | None, idle_ttl: float | None = None,
+                max_idle_warm: int | None = None) -> tuple[float, int]:
+    """``(idle TTL, max idle warm children)``: explicit values win over env/config/defaults."""
+    ttl = idle_ttl if idle_ttl is not None else _plugin_config.resolve_float(
+        "idle_ttl_seconds", IDLE_TTL_ENV, IDLE_TTL_SECONDS, minimum=0.0, source_env=env_source)
+    cap = max_idle_warm if max_idle_warm is not None else _plugin_config.resolve_int(
+        "max_idle_warm", MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0, source_env=env_source)
+    return ttl, max(0, cap)
+
+
+def prewarm_standby_count(env_source: Mapping[str, str] | None) -> int:
+    return _plugin_config.resolve_int("prewarm_standby_count", PREWARM_STANDBY_ENV, PREWARM_STANDBY_COUNT,
+                                      minimum=0, source_env=env_source)
+
+
+def standby_target(env_source: Mapping[str, str] | None, idle_ttl: float | None = None,
+                   max_idle_warm: int | None = None) -> int:
+    """Standby children a pre-warming registry keeps ready (HAP-4); 0 turns pre-warming off."""
+    ttl, cap = idle_limits(env_source, idle_ttl, max_idle_warm)
+    if ttl <= 0.0:  # a standby would expire the moment it is ready
+        return 0
+    return min(prewarm_standby_count(env_source), cap)
+
+
 class Registry:
     """Process-global conversations keyed by the Hermes conversation key; idle ones are reaped.
 
@@ -2914,23 +2938,15 @@ class Registry:
         self.schedule_prewarm()
 
     def _limits(self) -> tuple[float, int]:
-        ttl = self._idle_ttl if self._idle_ttl is not None else _plugin_config.resolve_float(
-            "idle_ttl_seconds", IDLE_TTL_ENV, IDLE_TTL_SECONDS, minimum=0.0, source_env=self._env_source)
-        cap = self._max_idle_warm if self._max_idle_warm is not None else _plugin_config.resolve_int(
-            "max_idle_warm", MAX_IDLE_WARM_ENV, MAX_IDLE_WARM, minimum=0, source_env=self._env_source)
-        return ttl, max(0, cap)
+        return idle_limits(self._env_source, self._idle_ttl, self._max_idle_warm)
 
     def _prewarm_standby_count(self) -> int:
-        return _plugin_config.resolve_int("prewarm_standby_count", PREWARM_STANDBY_ENV, PREWARM_STANDBY_COUNT,
-                                          minimum=0, source_env=self._env_source)
+        return prewarm_standby_count(self._env_source)
 
     def _standby_target(self) -> int:
         if not self._prewarm_enabled:
             return 0
-        ttl, cap = self._limits()
-        if ttl <= 0.0:  # a standby would expire the moment it is ready
-            return 0
-        return min(self._prewarm_standby_count(), cap)
+        return standby_target(self._env_source, self._idle_ttl, self._max_idle_warm)
 
     def _collect_reapable_locked(
         self,

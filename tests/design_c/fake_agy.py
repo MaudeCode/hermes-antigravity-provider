@@ -13,6 +13,7 @@ steps: {"call": {"name": str, "arguments": {...}}}  POST tools/call to the sessi
        {"foreign": true}                              a tool_call update that is not ours (native tool running)
        {"refused_native": true}                       a native tool tried and refused (pending -> failed)
 available_models     models.availableModels list passed through by session/new
+new_error            JSON-RPC error object every session/new answers with (e.g. a -32000 auth failure)
 config_options       configOptions list passed through by session/new
 reject_mid_session_switch  refuse session/set_model / session/set_config_option once the session has prompted
 Prompts are numbered across fake processes (counted from the log), so a respawned child continues the script.
@@ -199,6 +200,9 @@ def main():
             sid = f"s{state['next_sid']}"
             state["sessions"][sid] = params["mcpServers"][0] if params.get("mcpServers") else None
             log(ev="new", sid=sid, meta=params.get("_meta"))
+            if B.get("new_error") is not None:
+                emit({"jsonrpc": "2.0", "id": rid, "error": B["new_error"]})
+                continue
             result: dict = {"sessionId": sid}
             if B.get("available_models") is not None:
                 result["models"] = {"availableModels": B["available_models"]}

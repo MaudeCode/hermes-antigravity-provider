@@ -253,6 +253,19 @@ def _repository_files(root: Path) -> list[Path]:
     return [root / value for value in paths if value]
 
 
+# Hermes Agent's plugin install scanner (tools/skills_guard.py) flags any
+# assignment of a 20+ character literal to a name ending in api_key/token/
+# secret/password as CRITICAL hardcoded_secret (Verdict: DANGEROUS, which
+# hard-blocks `hermes plugins install/update` even with --force). Checking
+# the shipped plugin tree against the same rule keeps benign filename/label
+# constants from breaking installs (HAP-16).
+HERMES_HARDCODED_SECRET_RE = re.compile(
+    r"(?i)(?:api[_-]?key|token|secret|password)\s*[=:]\s*[\"']"
+    r"(?!(?-i:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)[\"'])"
+    r"[A-Za-z0-9+/=_-]{20,}"
+)
+
+
 def _public_surface_findings(relative: str, text: str) -> list[str]:
     """Boundary rules over the public distribution surface."""
     rules: list[str] = []
@@ -267,6 +280,12 @@ def _public_surface_findings(relative: str, text: str) -> list[str]:
         # public closure; it carries no personal-ops naming whatsoever.
         if any(token in text for token in PERSONAL_OPS_TOKENS):
             rules.append("personal_ops_reference")
+        if any(
+            "hermes_hardcoded_secret" not in _suppressed_rules(line)
+            and HERMES_HARDCODED_SECRET_RE.search(line)
+            for line in text.splitlines()
+        ):
+            rules.append("hermes_hardcoded_secret")
     elif relative in PUBLIC_CLOSURE_FILES:
         if any(token in text for token in PERSONAL_OPS_TOKENS):
             rules.append("personal_ops_reference")

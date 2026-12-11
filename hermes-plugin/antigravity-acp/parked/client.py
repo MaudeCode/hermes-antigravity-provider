@@ -207,7 +207,7 @@ def _resolve_launch_installing_agy(
 
 NATIVE_AGY_AGENT = "hermes-parked"
 NATIVE_AGY_APP_DATA = "antigravity-cli"  # agy's default relative --app-data-dir, resolved under --gemini-dir
-NATIVE_AGY_TOKEN = "antigravity-oauth-token"
+NATIVE_AGY_LOGIN_FILE = "antigravity-oauth-token"
 
 
 def _link_native_agy_app_data(profile: Path, app_data_home: Path) -> None:
@@ -221,7 +221,7 @@ def _link_native_agy_app_data(profile: Path, app_data_home: Path) -> None:
                 return
             link.unlink()
         elif link.is_dir():
-            if (link / NATIVE_AGY_TOKEN).exists():
+            if (link / NATIVE_AGY_LOGIN_FILE).exists():
                 return  # someone logged into the profile directly: never delete those credentials
             shutil.rmtree(link)
         os.symlink(source, link, target_is_directory=True)

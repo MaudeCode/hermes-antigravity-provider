@@ -49,15 +49,15 @@ def test_parked_profile_disables_every_native_tool_privately_and_is_reused(tmp_p
 @pytest.mark.parametrize("logged_in", [False, True])
 def test_parked_profile_upgrades_an_empty_login_store_but_keeps_one_with_a_token(tmp_path, logged_in):
     """HAP-14: pre-fix installs left an empty ``antigravity-cli`` dir that agy read instead of the login."""
-    stale = tmp_path / "cache" / "agy-parked-profile" / "antigravity-cli"
-    stale.mkdir(parents=True)
-    if logged_in:
-        (stale / "antigravity-oauth-token").write_text("token", encoding="utf-8")
     home = tmp_path / "home"
+    link = ensure_native_agy_parked_profile(tmp_path, app_data_home=home) / "antigravity-cli"
+    link.unlink()
+    link.mkdir()  # what agy leaves when it runs without the link
+    if logged_in:
+        (link / "antigravity-oauth-token").write_text("token", encoding="utf-8")
 
-    profile = ensure_native_agy_parked_profile(tmp_path, app_data_home=home)
+    ensure_native_agy_parked_profile(tmp_path, app_data_home=home)
 
-    link = profile / "antigravity-cli"
     assert link.is_symlink() != logged_in
     if logged_in:
         assert (link / "antigravity-oauth-token").read_text(encoding="utf-8") == "token"

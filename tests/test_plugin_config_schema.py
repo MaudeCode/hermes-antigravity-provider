@@ -734,10 +734,13 @@ def test_parked_turn_isolates_native_agy_acp_with_the_parked_profile(
     with pytest.raises(_Launched):
         client._create_chat_completion(model="m", messages=[{"role": "user", "content": "hi"}])
 
-    profile = home / "cache" / "agy-parked-profile"
+    (launched_command, launched_args), = launched
+    profile = Path(launched_args[launched_args.index("--gemini-dir") + 1]) if "<profile>" in added else None
     want = [str(profile) if arg == "<profile>" else arg for arg in added]
-    assert launched == [(command, [*args, *want])]  # the registry key and resume scope see these args
-    assert (profile / "agents" / "hermes-parked.md").is_file() == ("--gemini-dir" in added)
+    assert (launched_command, launched_args) == (command, [*args, *want])  # the registry key sees these args
+    if profile is not None:  # one profile per turn home (HAP-14), all under the Hermes home's cache
+        assert profile.parent == home / "cache" / "agy-parked-profile"
+        assert (profile / "agents" / "hermes-parked.md").is_file()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlinks")
@@ -754,21 +757,27 @@ def test_parked_turn_points_the_profile_login_store_at_the_turn_home(monkeypatch
     isolated_home = (tmp_path / "isolated").resolve()
     isolated_home.mkdir()
 
-    def launch() -> None:
-        def capture(*_args, **_kwargs):
+    def launch() -> Path:
+        launched: list[list[str]] = []
+
+        def capture(_command, args, **_kwargs):
+            launched.append(list(args))
             raise _Launched
 
         monkeypatch.setattr(parked, "_registry", capture)
         client = parked.AntigravityAcpMcpClient(acp_command=command, acp_args=["acp"])
         with pytest.raises(_Launched):
             client._create_chat_completion(model="m", messages=[{"role": "user", "content": "hi"}])
+        (args,) = launched
+        return Path(args[args.index("--gemini-dir") + 1]) / "antigravity-cli"
 
     command = _fake_executable(user_home / ".local" / "bin" / "agy")
-    link = home / "cache" / "agy-parked-profile" / "antigravity-cli"
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME", "0")
-    launch()
-    assert link.is_symlink() and link.resolve() == user_home / ".gemini" / "antigravity-cli"
+    host_link = launch()
+    assert host_link.is_symlink() and host_link.resolve() == user_home / ".gemini" / "antigravity-cli"
 
     monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_ISOLATED_HOME", str(isolated_home))
-    launch()  # turning isolation on retargets the link and never leaves it on the host home
-    assert link.is_symlink() and link.resolve() == isolated_home / ".gemini" / "antigravity-cli"
+    isolated_link = launch()
+    assert isolated_link.is_symlink() and isolated_link.resolve() == isolated_home / ".gemini" / "antigravity-cli"
+    # A registry still running for the first home keeps its own login: homes never share one --gemini-dir.
+    assert host_link.resolve() == user_home / ".gemini" / "antigravity-cli"

@@ -162,13 +162,16 @@ def ensure_native_agy_parked_profile(
 
     HAP-9: native ``agy acp`` 1.5.26 ignores ``_meta.antigravity.disabledTools`` and, by default, loads
     ``~/.gemini`` skills that call native tools on turn 1; this agent profile is what it does honour.
-    With *app_data_home*, the profile also shares that home's ``agy`` login (HAP-14).
+    With *app_data_home*, the profile is that home's own and shares its ``agy`` login (HAP-14): live
+    registries for different homes never share one ``--gemini-dir``, so none can read another's token.
     """
-    profile = Path(hermes_home) / "cache" / "agy-parked-profile"
+    base = profile = Path(hermes_home) / "cache" / "agy-parked-profile"
+    if app_data_home is not None:
+        profile = base / hashlib.sha256(os.fsencode(os.path.abspath(app_data_home))).hexdigest()[:16]
     agents = profile / "agents"
     agents.mkdir(parents=True, exist_ok=True)
-    profile.chmod(0o700)
-    agents.chmod(0o700)
+    for directory in {base, profile, agents}:
+        directory.chmod(0o700)
     if app_data_home is not None:
         _link_native_agy_app_data(profile, Path(app_data_home))
     agent = agents / f"{NATIVE_AGY_AGENT}.md"

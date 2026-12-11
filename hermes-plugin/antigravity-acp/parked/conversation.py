@@ -99,6 +99,8 @@ PREWARM_STANDBY_COUNT = 1  # initialized agy children kept ready for brand-new c
 # agy_acp_server 1.5.2 spawns a localharness_external (~180 MiB) per session/new and session/close does not reap it.
 # Recycling the warm child after a few session opens bounds RSS while normal continue/resume_held stays on 1 child.
 MAX_SESSIONS_PER_CONN = 3
+# Native agy (1.5.26+) spawns no per-session child, so recycling only re-pays its ~1 s backend boot (HAP-15).
+NATIVE_AGY_MAX_SESSIONS_PER_CONN = 32
 DEFAULT_MAX_FAILOVERS = 1
 STEP_DEADLINE_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_STEP_DEADLINE_SECONDS"
 IDLE_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_IDLE_TTL_SECONDS"
@@ -1401,8 +1403,12 @@ class Conversation:
                  resume_store_path: Path | None = None,
                  resume_scope: str = "",
                  on_idle: Callable[[Conversation], None] | None = None,
-                 claim_standby: Callable[[], tuple[AcpConnection, str] | None] | None = None):
+                 claim_standby: Callable[[], tuple[AcpConnection, str] | None] | None = None,
+                 default_max_sessions: int = MAX_SESSIONS_PER_CONN,
+                 on_models_discovered: Callable[[Mapping[str, Any]], None] | None = None):
         self.key = key
+        self._default_max_sessions = default_max_sessions
+        self._on_models_discovered = on_models_discovered  # fed each session/new surface (HAP-15)
         self._on_idle = on_idle
         self._claim_standby = claim_standby  # Registry's pre-warmed (conn, cwd), adopted instead of a cold spawn
         self._env_source = dict(env_source) if env_source is not None else None
@@ -2219,7 +2225,7 @@ class Conversation:
         if self._max_sessions_per_conn_override is not None:
             return max(1, int(self._max_sessions_per_conn_override))
         return _plugin_config.resolve_int(
-            "max_sessions_per_conn", MAX_SESSIONS_PER_CONN_ENV, MAX_SESSIONS_PER_CONN, minimum=1
+            "max_sessions_per_conn", MAX_SESSIONS_PER_CONN_ENV, self._default_max_sessions, minimum=1
         )
 
     def _connection(self, model: str | None = None) -> AcpConnection:
@@ -2355,6 +2361,8 @@ class Conversation:
                 ) from None
             raise open_exc
         assert session is not None
+        if self._on_models_discovered is not None:
+            self._on_models_discovered(session.surface)
         abort: BaseException | None = None
         with self.lock:
             if self.conn is conn:
@@ -2865,7 +2873,7 @@ class Conversation:
 
 @dataclass
 class _Standby:
-    """A pre-warmed agy child: ``start()`` + ``initialize()`` only, never ``session/new`` (HAP-4)."""
+    """A pre-warmed agy child: ``start()`` + ``initialize()``, plus a closed probe session on native agy (HAP-15)."""
 
     conn: AcpConnection
     cwd: str
@@ -2913,6 +2921,10 @@ class Registry:
     children with no session yet, so a brand-new conversation adopts one instead of paying the cold spawn.
     Standby children count toward ``max_idle_warm`` and expire after the idle TTL. Mux launches never
     pre-warm: their children bind the conversation's affinity and model at spawn time.
+
+    With ``prewarm_session_probe`` (HAP-15, native ``agy`` only) each standby also opens and closes one session,
+    because native ``agy`` boots its backend on the first ``session/new``, not at ``initialize``. The probe's
+    model surface goes to ``on_models_discovered``, as does every conversation's ``session/new`` surface.
     """
 
     def __init__(self, spawn: Callable[[str, str], AcpConnection], idle_ttl: float | None = None,
@@ -2920,8 +2932,14 @@ class Registry:
                  env_source: Mapping[str, str] | None = None,
                  resume_store_path: Path | None = None,
                  resume_scope: str = "",
-                 prewarm_enabled: bool = False):
+                 prewarm_enabled: bool = False,
+                 prewarm_session_probe: bool = False,
+                 default_max_sessions: int = MAX_SESSIONS_PER_CONN,
+                 on_models_discovered: Callable[[Mapping[str, Any]], None] | None = None):
         self._spawn = spawn
+        self._prewarm_session_probe = prewarm_session_probe
+        self._default_max_sessions = default_max_sessions
+        self._on_models_discovered = on_models_discovered
         self._idle_ttl = idle_ttl
         self._max_idle_warm = max_idle_warm
         self._max_failovers = max_failovers
@@ -3116,7 +3134,11 @@ class Registry:
                         closed = self._closed
                     if not closed:
                         conn = self._spawn("", cwd)
+                        if self._prewarm_session_probe:
+                            self._probe_session(conn, cwd)
             except Exception as exc:  # the next turn simply spawns cold; the next trigger retries
+                if conn is not None:
+                    conn.close()  # never enqueue a child whose probe session failed
                 logger.warning("acp-mcp: standby pre-warm failed: %s: %s", type(exc).__name__, exc)
                 if cwd:
                     shutil.rmtree(cwd, ignore_errors=True)
@@ -3134,9 +3156,20 @@ class Registry:
                 continue
             self.reap_idle()  # the new standby holds an idle warm slot: trim LRU conversations, arm its expiry
 
+    def _probe_session(self, conn: AcpConnection, cwd: str) -> None:
+        """Open and close one session so native agy's backend boot finishes before a turn adopts ``conn``."""
+        sess = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=60.0)
+        sid = str(sess.get("sessionId") or "") if isinstance(sess, dict) else ""
+        if not sid:
+            raise ProviderError("standby probe session/new returned no sessionId")
+        conn.close_session(sid)
+        if self._on_models_discovered is not None:
+            self._on_models_discovered(sess)
+
     def _conversation(self, key: str, **kwargs: Any) -> Conversation:
         return Conversation(key, self._spawn, max_failovers=self._max_failovers, claim_standby=self.claim_standby,
-                            **kwargs)
+                            default_max_sessions=self._default_max_sessions,
+                            on_models_discovered=self._on_models_discovered, **kwargs)
 
     def get(self, key: str) -> Conversation:
         if not key:

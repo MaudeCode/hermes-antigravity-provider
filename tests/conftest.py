@@ -39,7 +39,7 @@ def _isolated_home_suite_opt_out(monkeypatch, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _teardown_plugin_idle_pools(monkeypatch):
-    """Drain module-level warm pools and parked registries before monkeypatch unloads them.
+    """Drain module-level warm pools, parked registries and model caches before monkeypatch unloads them.
 
     Depends on ``monkeypatch`` so pytest runs this teardown *before* monkeypatch
     pops dynamically loaded plugin modules from ``sys.modules``, preventing
@@ -58,3 +58,6 @@ def _teardown_plugin_idle_pools(monkeypatch):
         if callable(shutdown_all) and hasattr(mod, "_registries"):
             with contextlib.suppress(Exception):
                 shutdown_all()
+            models_cache = getattr(mod, "_models_cache", None)
+            if isinstance(models_cache, dict):
+                models_cache.clear()  # HAP-15: discovered models are process-wide; never leak into a later test

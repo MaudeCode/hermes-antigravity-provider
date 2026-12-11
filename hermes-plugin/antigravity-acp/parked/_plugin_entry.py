@@ -15,9 +15,6 @@ import logging
 import os
 import re
 import tempfile
-import threading
-import time
-from collections.abc import Mapping
 from typing import Any
 
 from providers import register_provider
@@ -25,27 +22,18 @@ from providers.base import ProviderProfile
 
 from . import plugin_config as _plugin_config
 from .client import (
+    _DISCOVERY_TTL_DEFAULT_SECONDS,  # noqa: F401 - re-exported for the profile's TTL contract tests
+    _DISCOVERY_TTL_MAX_SECONDS,  # noqa: F401
     _capture_turn_env,
     _configured_command,
     _default_official_command,
+    _discovery_ttl,
     _profile_raw_env,
+    cached_models,
+    models_key,
     prewarm_standby,
+    remember_models,
 )
-
-_DISCOVERY_TTL_DEFAULT_SECONDS = 600.0
-_DISCOVERY_TTL_MAX_SECONDS = 86400.0
-
-
-def _discovery_ttl(source_env: Mapping[str, str] | None = None) -> float:
-    """Operator TTL override, read per call; garbage/negative/NaN fall back to the default, never crash."""
-    return _plugin_config.resolve_float(
-        "discovery_ttl_seconds",
-        "HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS",
-        _DISCOVERY_TTL_DEFAULT_SECONDS,
-        minimum=0.0,
-        maximum_clamp=_DISCOVERY_TTL_MAX_SECONDS,
-        source_env=source_env,
-    )
 
 
 logger = logging.getLogger(__name__)
@@ -147,7 +135,8 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         Mirrors the standalone antigravity-acp profile's contract: server rows only, ``None`` on any
         failure (the picker then shows ``fallback_models``, which is intentionally empty — an
         unverified model is never offered). A fresh cached listing answers without spawning the server;
-        the cache is keyed by the resolved launcher, so repointing the launcher invalidates it.
+        the cache is keyed by the resolved launcher, so repointing the launcher invalidates it. A standby
+        warm-up or a turn of the same launch fills the same cache (HAP-15).
         With ``collapse_effort_models`` on, effort sibling ids are listed as one base-id row.
         """
         rows = self._server_model_rows()
@@ -166,25 +155,15 @@ class AntigravityAcpMcpProfile(ProviderProfile):
             )
         except Exception:  # noqa: BLE001 - discovery must fail closed on broken profile policy
             return None
-        launcher = (launcher_command, tuple(launcher_args))
-        cache_key = (owner_home, isolated_home, launcher)
-        cache_lock = getattr(self, "_models_cache_lock", None)
-        if cache_lock is None:
-            cache_lock = threading.Lock()
-            self._models_cache_lock = cache_lock
-        with cache_lock:
-            cache_map = getattr(self, "_models_cache", None)
-            if not isinstance(cache_map, dict):
-                cache_map = {}
-                self._models_cache = cache_map
-            cached = cache_map.get(cache_key)
-            if cached is not None and time.monotonic() < cached[0]:
-                return list(cached[1])
+        cache_key = models_key(owner_home, isolated_home, launcher_command, launcher_args)
+        cached = cached_models(cache_key, _discovery_ttl(raw_env))
+        if cached is not None:
+            return cached
         try:
             from .acp_connection import AcpConnection
 
             with tempfile.TemporaryDirectory(prefix="hermes-acp-discover-") as discover_cwd:
-                conn = AcpConnection(launcher[0], list(launcher[1]), discover_cwd, base_env=child_env)
+                conn = AcpConnection(launcher_command, list(launcher_args), discover_cwd, base_env=child_env)
                 conn.start()
                 try:
                     conn.initialize(timeout=60.0)
@@ -196,28 +175,9 @@ class AntigravityAcpMcpProfile(ProviderProfile):
                     conn.close()
         except Exception:  # noqa: BLE001 - discovery failure must fail closed, never fake a picker
             return None
-        models = sess.get("models") if isinstance(sess, dict) else None
-        entries = models.get("availableModels") if isinstance(models, dict) else None
-        rows: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for entry in entries if isinstance(entries, list) else []:
-            if not isinstance(entry, dict):
-                continue
-            raw_id = entry.get("modelId")
-            model_id = raw_id.strip() if isinstance(raw_id, str) else ""
-            if not model_id or model_id in seen:
-                continue
-            seen.add(model_id)
-            row: dict[str, Any] = {"id": model_id}
-            raw_name = entry.get("name")
-            label = raw_name.strip() if isinstance(raw_name, str) else ""
-            if label and label != model_id:
-                row["label"] = label
-            rows.append(row)
+        rows = remember_models(cache_key, sess)
         if not rows:
             return None
-        with cache_lock:
-            cache_map[cache_key] = (time.monotonic() + _discovery_ttl(raw_env), list(rows))
         # HAP-13: the launcher just answered, so warm the first chat's child now.
         prewarm_standby(self.process_command, self.process_args, raw_env=raw_env)
         return rows

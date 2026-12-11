@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import shlex
 import sys
 import threading
 import types
@@ -260,3 +261,119 @@ def test_import_registration_and_direct_client_construction_warm_nothing(spawns,
     module.register_parked_profiles(stored_process_command=sys.executable, stored_process_args=(FAKE_AGY, "{}"))
     facade.AntigravityAcpMcpClient(acp_command=sys.executable, acp_args=[FAKE_AGY, "{}"])
     assert len(registered) == 1 and facade._registries == {} and spawns == []
+
+
+MAX_SESSIONS_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_MAX_SESSIONS_PER_CONN"
+
+
+def _launch(tmp_path, native: bool, **behaviour):
+    """``(command, args)`` serving the fake agy: native ``agy acp`` (a POSIX ``agy`` script) or a non-native launch."""
+    log = tmp_path / "agy.log"
+    spec = json.dumps({"available_models": MODELS, "log": str(log), "log_init": True, "session_close": True,
+                       **behaviour})
+    if not native:
+        return sys.executable, [FAKE_AGY, spec], log
+    agy = tmp_path / "bin" / "agy"
+    agy.parent.mkdir(exist_ok=True)
+    agy.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(FAKE_AGY)} {shlex.quote(spec)}\n",
+                   encoding="utf-8")
+    agy.chmod(0o755)
+    return str(agy), ["acp"], log
+
+
+def _log_events(log) -> list[str]:
+    return [json.loads(line)["ev"] for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="a POSIX shell script stands in for the native agy binary")
+
+
+@posix_only
+@pytest.mark.parametrize(("native", "expected"), [(True, ["init", "new", "close_session"]), (False, ["init"])],
+                         ids=["native-agy", "non-native"])
+def test_native_standby_boots_the_backend_with_a_closed_probe_session(tmp_path, native, expected):
+    """HAP-15: native agy boots its backend on the first session/new, so its standby opens and closes one."""
+    command, args, log = _launch(tmp_path, native)
+    reg = facade._registry(command, args, owner_home=str(tmp_path), isolated_home="", source_env={})
+    try:
+        _drain(reg)
+        assert len(reg._standby) == 1
+        assert _log_events(log) == expected
+    finally:
+        reg.close_all()
+
+
+@posix_only
+def test_a_failed_probe_session_closes_the_child_and_leaves_standby_empty(tmp_path, monkeypatch):
+    command, args, log = _launch(tmp_path, True, new_error={"code": -32000, "message": "Authentication required"})
+    spawned = []
+    real_factory = facade._spawn_factory
+
+    def recording_factory(*f_args, **f_kwargs):
+        spawn = real_factory(*f_args, **f_kwargs)
+        return lambda *s_args, **s_kwargs: spawned.append(spawn(*s_args, **s_kwargs)) or spawned[-1]
+
+    monkeypatch.setattr(facade, "_spawn_factory", recording_factory)
+    reg = facade._registry(command, args, owner_home=str(tmp_path), isolated_home="", source_env={})
+    try:
+        _drain(reg)
+        assert _log_events(log) == ["init", "new"]
+        assert not reg._standby
+        (conn,) = spawned
+        assert conn.exited and not os.path.exists(conn.cwd)
+    finally:
+        reg.close_all()
+
+
+@posix_only
+@pytest.mark.parametrize("warmed_by", ["native-standby", "turn"])
+def test_discover_models_reuses_rows_a_warm_up_or_turn_already_fetched(entry, monkeypatch, tmp_path, warmed_by):
+    """HAP-15: the standby probe and live session/new fill the cache discover_models() reads: no second child."""
+    module, _ = entry
+    if warmed_by == "native-standby":
+        command, args, log = _launch(tmp_path, True)
+        profile = module.AntigravityAcpMcpProfile(name="antigravity-acp", base_url="acp://antigravity",
+                                                  process_command=command, process_args=tuple(args))
+        client = profile.create_client()
+        (reg,) = facade._registries.values()
+        _drain(reg)
+    else:
+        monkeypatch.setenv(PREWARM_STANDBY_ENV, "0")
+        command, args, log = _launch(tmp_path, False, script=[[{"text": "hi"}]])
+        profile = module.AntigravityAcpMcpProfile(name="antigravity-acp", base_url="acp://antigravity",
+                                                  process_command=command, process_args=tuple(args))
+        client = profile.create_client()
+        client.chat.completions.create(model="fake-model-a", messages=[{"role": "user", "content": "hi"}])
+    assert _log_events(log).count("init") == 1
+    assert profile.discover_models() == [{"id": "fake-model-a"}]
+    assert _log_events(log).count("init") == 1  # answered from the shared cache, no throwaway child
+    client.close()
+
+
+@pytest.mark.parametrize(
+    ("command", "env", "config", "limit"),
+    [
+        ("agy", {}, None, 32),  # native agy acp: no per-session child to bound
+        ("agy", {MAX_SESSIONS_ENV: "5"}, None, 5),
+        ("agy", {}, 4, 4),
+        ("acp-server", {}, None, 3),  # agy_acp_server 1.5.2 leaks a child per session/new
+    ],
+    ids=["native-default", "native-env-override", "native-config-override", "non-native"],
+)
+def test_native_agy_recycles_its_warm_child_after_32_sessions_unless_overridden(
+    spawns, tmp_path, monkeypatch, command, env, config, limit
+):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    real_setting = facade._plugin_config.get_setting
+    monkeypatch.setattr(facade._plugin_config, "get_setting",
+                        lambda key, *a, **k: config if key == "max_sessions_per_conn" else real_setting(key, *a, **k))
+    args = ["acp"] if command == "agy" else [str(tmp_path)]
+    reg = facade._registry(command, args, owner_home=str(tmp_path), isolated_home="",
+                           source_env={PREWARM_STANDBY_ENV: "0"})
+    conv = reg.get("chat")
+    first = conv._connection()
+    conv._conn_sessions = limit - 1
+    assert conv._connection() is first
+    conv._conn_sessions = limit
+    assert conv._connection() is not first and first.closed

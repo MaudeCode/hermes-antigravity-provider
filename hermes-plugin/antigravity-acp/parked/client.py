@@ -13,6 +13,7 @@ import queue
 import shutil
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +32,8 @@ from ._upstream import (
 )
 from .acp_connection import AcpConnection
 from .conversation import (
+    MAX_SESSIONS_PER_CONN,
+    NATIVE_AGY_MAX_SESSIONS_PER_CONN,
     Conversation,
     ConversationClosed,
     ProviderError,
@@ -52,6 +55,71 @@ _EFFORT_TO_THINKING = {"none": "low", "minimal": "low", "low": "low", "medium": 
 
 
 logger = logging.getLogger(__name__)
+
+DISCOVERY_TTL_ENV = "HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS"
+_DISCOVERY_TTL_DEFAULT_SECONDS = 600.0
+_DISCOVERY_TTL_MAX_SECONDS = 86400.0
+ModelsKey = tuple[str, str, tuple[str, tuple[str, ...]]]  # (owner home, isolated home, (command, launch args))
+_models_cache: dict[ModelsKey, tuple[float, list[dict[str, Any]]]] = {}
+_models_cache_lock = threading.Lock()
+
+
+def _discovery_ttl(source_env: Mapping[str, str] | None = None) -> float:
+    """Operator TTL override, read per call; garbage/negative/NaN fall back to the default, never crash."""
+    return _plugin_config.resolve_float(
+        "discovery_ttl_seconds",
+        DISCOVERY_TTL_ENV,
+        _DISCOVERY_TTL_DEFAULT_SECONDS,
+        minimum=0.0,
+        maximum_clamp=_DISCOVERY_TTL_MAX_SECONDS,
+        source_env=source_env,
+    )
+
+
+def models_key(owner_home: str, isolated_home: str, command: str, args: Sequence[str]) -> ModelsKey:
+    """Model-discovery cache key: the launch as resolved, before native ``agy`` profile flags are added."""
+    return (owner_home, isolated_home, (command, tuple(args)))
+
+
+def parse_available_models(sess: Any) -> list[dict[str, Any]]:
+    """Picker rows from a ``session/new`` result's ``models.availableModels``; malformed entries are skipped."""
+    models = sess.get("models") if isinstance(sess, Mapping) else None
+    entries = models.get("availableModels") if isinstance(models, Mapping) else None
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("modelId")
+        model_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        row: dict[str, Any] = {"id": model_id}
+        raw_name = entry.get("name")
+        label = raw_name.strip() if isinstance(raw_name, str) else ""
+        if label and label != model_id:
+            row["label"] = label
+        rows.append(row)
+    return rows
+
+
+def remember_models(key: ModelsKey, sess: Any) -> list[dict[str, Any]]:
+    """Cache the rows a ``session/new`` under launch ``key`` returned (discovery, standby probe or turn)."""
+    rows = parse_available_models(sess)
+    if rows:
+        with _models_cache_lock:
+            _models_cache[key] = (time.monotonic(), list(rows))
+    return rows
+
+
+def cached_models(key: ModelsKey, ttl: float) -> list[dict[str, Any]] | None:
+    """Rows cached for ``key`` less than ``ttl`` seconds ago, else ``None``."""
+    with _models_cache_lock:
+        hit = _models_cache.get(key)
+    if hit is None or time.monotonic() - hit[0] >= ttl:
+        return None
+    return list(hit[1])
 
 
 def max_failovers() -> int:
@@ -316,6 +384,7 @@ def _registry(
     isolated_home: str | None = None,
     base_env: Mapping[str, str] | None = None,
     source_env: Mapping[str, str] | None = None,
+    discovery_key: ModelsKey | None = None,
 ) -> Registry:
     resolved_owner = (
         owner_home
@@ -346,12 +415,19 @@ def _registry(
             }
             env_lock = threading.Lock()
             _registry_env_states[key] = (env_state, env_lock)
+            mux = _acp_launch_is_mux(command, args)
+            native = not mux and _plugin_config.launches_native_agy_acp(command, args)
+            cache_key = discovery_key or models_key(resolved_owner, resolved_iso, command, args)
             reg = _registries[key] = Registry(
                 _spawn_factory(command, args, env_state=env_state, env_lock=env_lock),
                 env_source=source_env,
                 resume_store_path=resume_store,
                 resume_scope=resume_scope,
-                prewarm_enabled=not _acp_launch_is_mux(command, args),
+                prewarm_enabled=not mux,
+                # HAP-15: native agy boots its backend on the first session/new and leaks no per-session child.
+                prewarm_session_probe=native,
+                default_max_sessions=NATIVE_AGY_MAX_SESSIONS_PER_CONN if native else MAX_SESSIONS_PER_CONN,
+                on_models_discovered=lambda sess: remember_models(cache_key, sess),
             )
         else:
             pair = _registry_env_states.get(key)
@@ -375,13 +451,15 @@ def _turn_registry(command: str, args: Sequence[str], raw_env: Mapping[str, str]
     the first turn looks up.
     """
     raw_env, owner_home, isolated_home, child_env = _capture_turn_env(command=command, args=args, raw_env=raw_env)
+    discovery_key = models_key(owner_home, isolated_home, command, args)  # what discover_models() looks up
     # The registry key and resume scope include these effective args.
     args = _with_native_agy_profile(
         command, args, Path(owner_home) if owner_home else get_hermes_home(),
         isolated_home=isolated_home, child_env=child_env,
     )
     registry = _registry(
-        command, args, owner_home=owner_home, isolated_home=isolated_home, base_env=child_env, source_env=raw_env
+        command, args, owner_home=owner_home, isolated_home=isolated_home, base_env=child_env, source_env=raw_env,
+        discovery_key=discovery_key,
     )
     return registry, raw_env
 

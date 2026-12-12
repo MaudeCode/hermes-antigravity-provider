@@ -1403,7 +1403,7 @@ class Conversation:
                  resume_store_path: Path | None = None,
                  resume_scope: str = "",
                  on_idle: Callable[[Conversation], None] | None = None,
-                 claim_standby: Callable[[], _Standby | None] | None = None,
+                 claim_standby: Callable[[int], _Standby | None] | None = None,
                  default_max_sessions: int = MAX_SESSIONS_PER_CONN,
                  on_models_discovered: Callable[[Mapping[str, Any]], list[dict[str, Any]]] | None = None):
         self.key = key
@@ -2256,7 +2256,7 @@ class Conversation:
                 conn.close()
             # HAP-4: adopt the registry's pre-warmed child (and its own dedicated cwd) instead of
             # paying the cold spawn + initialize. Only a conversation that owns its cwd may move.
-            standby = self._claim_standby() if self._owns_cwd and self._claim_standby is not None else None
+            standby = self._claim_standby(max_sessions) if self._owns_cwd and self._claim_standby is not None else None
             if standby is not None:
                 conn, standby_cwd = standby.conn, standby.cwd
                 with self.lock:
@@ -3093,13 +3093,13 @@ class Registry:
         self.reap_idle(enforce_cap=(cap == 0))
         self.schedule_prewarm()
 
-    def claim_standby(self) -> _Standby | None:
-        """Hand a live, unexpired standby to a conversation about to spawn, or ``None``."""
-        standby = self._take_standby()
+    def claim_standby(self, max_sessions: int) -> _Standby | None:
+        """Hand a live standby with room for the conversation's next session to the caller."""
+        standby = self._take_standby(max_sessions)
         self.schedule_prewarm()
         return standby
 
-    def _take_standby(self) -> _Standby | None:
+    def _take_standby(self, max_sessions: int | None = None) -> _Standby | None:
         ttl, _ = self._limits()
         now = time.monotonic()
         stale: list[_Standby] = []
@@ -3107,7 +3107,7 @@ class Registry:
         with self._lock:
             while self._standby and claimed is None:
                 s = self._standby.popleft()
-                if s.stale(now, ttl):
+                if s.stale(now, ttl) or (max_sessions is not None and s.prior_sessions >= max_sessions):
                     stale.append(s)
                 else:
                     claimed = s

@@ -348,19 +348,25 @@ def test_cold_discovery_hands_its_only_child_to_the_first_turn(entry, tmp_path, 
     client.close()
 
 
-def test_non_native_discovery_probe_counts_toward_recycling(entry, tmp_path, monkeypatch):
-    monkeypatch.setenv(MAX_SESSIONS_ENV, "2")
+@pytest.mark.parametrize("limit", [1, 2])
+def test_non_native_discovery_probe_counts_toward_recycling(entry, tmp_path, monkeypatch, limit):
+    monkeypatch.setenv(MAX_SESSIONS_ENV, str(limit))
     command, args, log = _launch(tmp_path, False, script=[[{"text": "hello"}]])
     profile = _profile(entry, command, args)
     assert profile.discover_models() == [{"id": "fake-model-a"}]
+    (reg,) = facade._registries.values()
+    child = reg._standby[0].conn
     client = profile.create_client()
     client.chat.completions.create(model="fake-model-a", messages=[{"role": "user", "content": "hi"}])
-    (reg,) = facade._registries.values()
     (conv,) = reg._conversations.values()
     _drain(reg)
     assert _log_events(log).count("new") == 2
-    child = conv.conn
-    assert conv._connection("fake-model-a") is not child and child.exited
+    if limit == 1:
+        assert conv.conn is not child
+    else:
+        assert conv.conn is child
+        assert conv._connection("fake-model-a") is not child
+    assert child.exited and not os.path.exists(child.cwd)
     client.close()
 
 

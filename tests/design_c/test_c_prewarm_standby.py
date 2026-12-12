@@ -176,10 +176,12 @@ def entry(monkeypatch):
     return importlib.import_module("antigravity_acp_mcp._plugin_entry"), registered
 
 
-def _profile(entry, command=sys.executable):
+def _profile(entry, command=sys.executable, args=None):
     module, _ = entry
-    return module.AntigravityAcpMcpProfile(name="antigravity-acp", base_url="acp://antigravity", process_command=command,
-                                           process_args=(FAKE_AGY, json.dumps({"available_models": MODELS})))
+    if args is None:
+        args = [FAKE_AGY, json.dumps({"available_models": MODELS})]
+    return module.AntigravityAcpMcpProfile(name="antigravity-acp", base_url="acp://antigravity",
+                                           process_command=command, process_args=tuple(args))
 
 
 class _Opened(Exception):
@@ -201,14 +203,8 @@ def _first_turn_registry(monkeypatch, client):
     return opened[0]
 
 
-@pytest.mark.parametrize("entry_point", ["discover_models", "create_client"])
-def test_profile_entry_points_prewarm_the_standby_the_first_turn_adopts(spawns, entry, monkeypatch, entry_point):
-    profile = _profile(entry)
-    if entry_point == "discover_models":
-        assert profile.discover_models() == [{"id": "fake-model-a"}]  # the live probe proves the launcher works
-        client = facade.AntigravityAcpMcpClient(command=profile.process_command, args=list(profile.process_args))
-    else:
-        client = profile.create_client()
+def test_create_client_prewarms_the_standby_the_first_turn_adopts(spawns, entry, monkeypatch):
+    client = _profile(entry).create_client()
     assert len(facade._registries) == 1, "no standby is warming before the first turn"
     (reg,) = facade._registries.values()
     _drain(reg)
@@ -303,45 +299,122 @@ def test_native_standby_boots_the_backend_with_a_closed_probe_session(tmp_path, 
         reg.close_all()
 
 
-@posix_only
-def test_a_failed_probe_session_closes_the_child_and_leaves_standby_empty(tmp_path, monkeypatch):
-    command, args, log = _launch(tmp_path, True, new_error={"code": -32000, "message": "Authentication required"})
+@pytest.fixture
+def started_children(monkeypatch):
+    """Count temporary and registry-owned launches of the fake ACP server."""
     spawned = []
-    real_factory = facade._spawn_factory
+    start = facade.AcpConnection.start
 
-    def recording_factory(*f_args, **f_kwargs):
-        spawn = real_factory(*f_args, **f_kwargs)
-        return lambda *s_args, **s_kwargs: spawned.append(spawn(*s_args, **s_kwargs)) or spawned[-1]
+    def record(conn):
+        start(conn)
+        spawned.append(conn)
 
-    monkeypatch.setattr(facade, "_spawn_factory", recording_factory)
+    monkeypatch.setattr(facade.AcpConnection, "start", record)
+    return spawned
+
+
+@posix_only
+def test_a_failed_probe_session_closes_the_child_and_leaves_standby_empty(tmp_path, started_children):
+    command, args, log = _launch(tmp_path, True, new_error={"code": -32000, "message": "Authentication required"})
     reg = facade._registry(command, args, owner_home=str(tmp_path), isolated_home="", source_env={})
     try:
         _drain(reg)
         assert _log_events(log) == ["init", "new"]
         assert not reg._standby
-        (conn,) = spawned
+        (conn,) = started_children
         assert conn.exited and not os.path.exists(conn.cwd)
     finally:
         reg.close_all()
+
+
+@pytest.mark.parametrize("native", [pytest.param(True, marks=posix_only), False], ids=["native-agy", "non-native"])
+def test_cold_discovery_hands_its_only_child_to_the_first_turn(entry, tmp_path, started_children, native):
+    command, args, log = _launch(tmp_path, native, script=[[{"text": "hello"}]])
+    profile = _profile(entry, command, args)
+    assert profile.discover_models() == [{"id": "fake-model-a"}]
+    (reg,) = facade._registries.values()
+    _drain(reg)
+    assert len(started_children) == 1
+    child = started_children[0]
+    assert reg._standby[0].conn is child and not child.exited
+    assert _log_events(log) == ["init", "new", "close_session"]
+    if native:
+        assert "--gemini-dir" in child._argv and "--agent" in child._argv
+    client = profile.create_client()
+    reply = client.chat.completions.create(model="fake-model-a", messages=[{"role": "user", "content": "hi"}])
+    assert reply.choices[0].message.content == "hello"
+    (conv,) = reg._conversations.values()
+    assert conv.conn is child and conv.cwd == child.cwd
+    client.close()
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_non_native_discovery_probe_counts_toward_recycling(entry, tmp_path, monkeypatch, limit):
+    monkeypatch.setenv(MAX_SESSIONS_ENV, str(limit))
+    command, args, log = _launch(tmp_path, False, script=[[{"text": "hello"}]])
+    profile = _profile(entry, command, args)
+    assert profile.discover_models() == [{"id": "fake-model-a"}]
+    (reg,) = facade._registries.values()
+    child = reg._standby[0].conn
+    client = profile.create_client()
+    client.chat.completions.create(model="fake-model-a", messages=[{"role": "user", "content": "hi"}])
+    (conv,) = reg._conversations.values()
+    _drain(reg)
+    assert _log_events(log).count("new") == 2
+    if limit == 1:
+        assert conv.conn is not child
+    else:
+        assert conv.conn is child
+        assert conv._connection("fake-model-a") is not child
+    assert child.exited and not os.path.exists(child.cwd)
+    client.close()
+
+
+@posix_only
+def test_uncached_discovery_probes_a_full_standby_without_another_launch(entry, tmp_path, monkeypatch, started_children):
+    monkeypatch.setenv("HERMES_ANTIGRAVITY_ACP_MCP_DISCOVERY_TTL_SECONDS", "0")
+    command, args, log = _launch(tmp_path, True)
+    profile = _profile(entry, command, args)
+    client = profile.create_client()
+    (reg,) = facade._registries.values()
+    _drain(reg)
+    assert profile.discover_models() == [{"id": "fake-model-a"}]
+    _drain(reg)
+    assert _log_events(log).count("new") == 2
+    assert started_children == [reg._standby[0].conn]
+    client.close()
+
+
+@pytest.mark.parametrize("outcome", ["disabled", "failed", "empty"])
+def test_discovery_discards_unusable_standby(entry, tmp_path, monkeypatch, started_children, outcome):
+    if outcome == "disabled":
+        monkeypatch.setenv(PREWARM_STANDBY_ENV, "0")
+    error = {"code": -32000, "message": "Authentication required"} if outcome == "failed" else None
+    command, args, log = _launch(tmp_path, False, new_error=error, available_models=[] if outcome == "empty" else MODELS)
+    profile = _profile(entry, command, args)
+    assert profile.discover_models() == ([{"id": "fake-model-a"}] if outcome == "disabled" else None)
+    for reg in facade._registries.values():
+        _drain(reg)
+        assert not reg._standby
+    assert "new" in _log_events(log)
+    (child,) = started_children
+    assert child.exited and not os.path.exists(child.cwd)
 
 
 @posix_only
 @pytest.mark.parametrize("warmed_by", ["native-standby", "turn"])
 def test_discover_models_reuses_rows_a_warm_up_or_turn_already_fetched(entry, monkeypatch, tmp_path, warmed_by):
     """HAP-15: the standby probe and live session/new fill the cache discover_models() reads: no second child."""
-    module, _ = entry
     if warmed_by == "native-standby":
         command, args, log = _launch(tmp_path, True)
-        profile = module.AntigravityAcpMcpProfile(name="antigravity-acp", base_url="acp://antigravity",
-                                                  process_command=command, process_args=tuple(args))
+        profile = _profile(entry, command, args)
         client = profile.create_client()
         (reg,) = facade._registries.values()
         _drain(reg)
     else:
         monkeypatch.setenv(PREWARM_STANDBY_ENV, "0")
         command, args, log = _launch(tmp_path, False, script=[[{"text": "hi"}]])
-        profile = module.AntigravityAcpMcpProfile(name="antigravity-acp", base_url="acp://antigravity",
-                                                  process_command=command, process_args=tuple(args))
+        profile = _profile(entry, command, args)
         client = profile.create_client()
         client.chat.completions.create(model="fake-model-a", messages=[{"role": "user", "content": "hi"}])
     assert _log_events(log).count("init") == 1

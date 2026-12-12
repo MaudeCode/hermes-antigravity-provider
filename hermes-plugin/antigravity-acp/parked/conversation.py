@@ -1403,9 +1403,9 @@ class Conversation:
                  resume_store_path: Path | None = None,
                  resume_scope: str = "",
                  on_idle: Callable[[Conversation], None] | None = None,
-                 claim_standby: Callable[[], tuple[AcpConnection, str] | None] | None = None,
+                 claim_standby: Callable[[int], _Standby | None] | None = None,
                  default_max_sessions: int = MAX_SESSIONS_PER_CONN,
-                 on_models_discovered: Callable[[Mapping[str, Any]], None] | None = None):
+                 on_models_discovered: Callable[[Mapping[str, Any]], list[dict[str, Any]]] | None = None):
         self.key = key
         self._default_max_sessions = default_max_sessions
         self._on_models_discovered = on_models_discovered  # fed each session/new surface (HAP-15)
@@ -2256,16 +2256,16 @@ class Conversation:
                 conn.close()
             # HAP-4: adopt the registry's pre-warmed child (and its own dedicated cwd) instead of
             # paying the cold spawn + initialize. Only a conversation that owns its cwd may move.
-            standby = self._claim_standby() if self._owns_cwd and self._claim_standby is not None else None
+            standby = self._claim_standby(max_sessions) if self._owns_cwd and self._claim_standby is not None else None
             if standby is not None:
-                conn, standby_cwd = standby
+                conn, standby_cwd = standby.conn, standby.cwd
                 with self.lock:
                     adopted = not self.closed
                     if adopted:
                         unused_cwd, self.cwd = self.cwd, standby_cwd
                         self.conn = conn
                         self._conn_model = req_model  # pre-warm never runs for mux launches, the only model-bound env
-                        self._conn_sessions = 0
+                        self._conn_sessions = standby.prior_sessions
                 if adopted:
                     if unused_cwd != standby_cwd:
                         shutil.rmtree(unused_cwd, ignore_errors=True)
@@ -2873,11 +2873,12 @@ class Conversation:
 
 @dataclass
 class _Standby:
-    """A pre-warmed agy child: ``start()`` + ``initialize()``, plus a closed probe session on native agy (HAP-15)."""
+    """An initialized child and any discovery session charged to its recycling budget."""
 
     conn: AcpConnection
     cwd: str
     created_at: float
+    prior_sessions: int = 0
 
     def stale(self, now: float, ttl: float) -> bool:
         return self.conn.exited or now - self.created_at >= ttl
@@ -2918,7 +2919,7 @@ class Registry:
     (``live``: a step running or tool calls handed to Hermes) is never reaped.
 
     With ``prewarm_enabled`` (HAP-4) the registry also keeps up to ``prewarm_standby_count`` initialized
-    children with no session yet, so a brand-new conversation adopts one instead of paying the cold spawn.
+    children with no active session, so a brand-new conversation adopts one instead of paying the cold spawn.
     Standby children count toward ``max_idle_warm`` and expire after the idle TTL. Mux launches never
     pre-warm: their children bind the conversation's affinity and model at spawn time.
 
@@ -2935,7 +2936,8 @@ class Registry:
                  prewarm_enabled: bool = False,
                  prewarm_session_probe: bool = False,
                  default_max_sessions: int = MAX_SESSIONS_PER_CONN,
-                 on_models_discovered: Callable[[Mapping[str, Any]], None] | None = None):
+                 on_models_discovered: Callable[[Mapping[str, Any]], list[dict[str, Any]]] | None = None,
+                 prewarm_on_create: bool = True):
         self._spawn = spawn
         self._prewarm_session_probe = prewarm_session_probe
         self._default_max_sessions = default_max_sessions
@@ -2953,7 +2955,8 @@ class Registry:
         self._standby: deque[_Standby] = deque()
         self._prewarm_thread: threading.Thread | None = None
         self._closed = False
-        self.schedule_prewarm()
+        if prewarm_on_create:
+            self.schedule_prewarm()
 
     def _limits(self) -> tuple[float, int]:
         return idle_limits(self._env_source, self._idle_ttl, self._max_idle_warm)
@@ -3090,8 +3093,13 @@ class Registry:
         self.reap_idle(enforce_cap=(cap == 0))
         self.schedule_prewarm()
 
-    def claim_standby(self) -> tuple[AcpConnection, str] | None:
-        """Hand a live, unexpired pre-warmed ``(conn, cwd)`` to a conversation about to spawn, or ``None``."""
+    def claim_standby(self, max_sessions: int) -> _Standby | None:
+        """Hand a live standby with room for the conversation's next session to the caller."""
+        standby = self._take_standby(max_sessions)
+        self.schedule_prewarm()
+        return standby
+
+    def _take_standby(self, max_sessions: int | None = None) -> _Standby | None:
         ttl, _ = self._limits()
         now = time.monotonic()
         stale: list[_Standby] = []
@@ -3099,13 +3107,12 @@ class Registry:
         with self._lock:
             while self._standby and claimed is None:
                 s = self._standby.popleft()
-                if s.stale(now, ttl):
+                if s.stale(now, ttl) or (max_sessions is not None and s.prior_sessions >= max_sessions):
                     stale.append(s)
                 else:
                     claimed = s
         self._discard_standby(stale)
-        self.schedule_prewarm()
-        return None if claimed is None else (claimed.conn, claimed.cwd)
+        return claimed
 
     def schedule_prewarm(self) -> None:
         """Start the pre-warm worker unless one is running or the standby pool is already full."""
@@ -3124,47 +3131,67 @@ class Registry:
                 if self._closed or len(self._standby) >= target:
                     self._prewarm_thread = None
                     return
-            conn: AcpConnection | None = None
-            cwd = ""
             try:
-                cwd = _make_acp_cwd()
-                # Same serialization as a turn's spawn + session/new, so pre-warming never races an open.
-                with _acp_open_guard():
-                    with self._lock:
-                        closed = self._closed
-                    if not closed:
-                        conn = self._spawn("", cwd)
-                        if self._prewarm_session_probe:
-                            self._probe_session(conn, cwd)
+                self._warm_standby()
             except Exception as exc:  # the next turn simply spawns cold; the next trigger retries
-                if conn is not None:
-                    conn.close()  # never enqueue a child whose probe session failed
                 logger.warning("acp-mcp: standby pre-warm failed: %s: %s", type(exc).__name__, exc)
-                if cwd:
-                    shutil.rmtree(cwd, ignore_errors=True)
                 with self._lock:
                     self._prewarm_thread = None
                 return
-            with self._lock:
-                kept = conn is not None and not self._closed
-                if kept:
-                    self._standby.append(_Standby(conn, cwd, time.monotonic()))
-            if not kept:
-                if conn is not None:
-                    conn.close()
-                shutil.rmtree(cwd, ignore_errors=True)
-                continue
-            self.reap_idle()  # the new standby holds an idle warm slot: trim LRU conversations, arm its expiry
 
-    def _probe_session(self, conn: AcpConnection, cwd: str) -> None:
-        """Open and close one session so native agy's backend boot finishes before a turn adopts ``conn``."""
-        sess = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=60.0)
+    def discover_models(self) -> list[dict[str, Any]] | None:
+        """Probe one child synchronously, leaving it ready for the first turn."""
+        rows = self._warm_standby(discover=True)
+        if rows:
+            self.schedule_prewarm()  # fill any further slots requested by the operator
+        return rows
+
+    def _warm_standby(self, *, discover: bool = False) -> list[dict[str, Any]] | None:
+        rows = None
+        # A turn, another discovery, or a background warm-up may have won the slot while we waited.
+        with _acp_open_guard():
+            with self._lock:
+                if self._closed or (not discover and len(self._standby) >= self._standby_target()):
+                    return None
+            # Only native agy can be probed repeatedly without retaining a subprocess per session.
+            standby = self._take_standby() if discover and self._prewarm_session_probe else None
+            conn = standby.conn if standby else None
+            cwd = standby.cwd if standby else _make_acp_cwd()
+            kept = False
+            try:
+                if conn is None:
+                    conn = self._spawn("", cwd)
+                if discover or self._prewarm_session_probe:
+                    sess = self._probe_session(conn, cwd, timeout=90.0 if discover else 60.0)
+                    if self._on_models_discovered is not None:
+                        rows = self._on_models_discovered(sess)
+                    if discover and not rows:
+                        return None
+                with self._lock:
+                    if not self._closed and len(self._standby) < self._standby_target():
+                        prior_sessions = 1 if discover and not self._prewarm_session_probe else 0
+                        self._standby.append(_Standby(conn, cwd, time.monotonic(), prior_sessions))
+                        kept = True
+            finally:
+                if not kept:
+                    try:
+                        if conn is not None:
+                            conn.close()
+                    finally:
+                        shutil.rmtree(cwd, ignore_errors=True)
+        if kept:
+            self.reap_idle()  # trim LRU conversations and arm standby expiry
+        return rows
+
+    @staticmethod
+    def _probe_session(conn: AcpConnection, cwd: str, *, timeout: float) -> dict[str, Any]:
+        """Open and close a probe session before a turn adopts the child."""
+        sess = conn.request("session/new", {"cwd": cwd, "mcpServers": []}, timeout=timeout)
         sid = str(sess.get("sessionId") or "") if isinstance(sess, dict) else ""
         if not sid:
             raise ProviderError("standby probe session/new returned no sessionId")
         conn.close_session(sid)
-        if self._on_models_discovered is not None:
-            self._on_models_discovered(sess)
+        return sess
 
     def _conversation(self, key: str, **kwargs: Any) -> Conversation:
         return Conversation(key, self._spawn, max_failovers=self._max_failovers, claim_standby=self.claim_standby,

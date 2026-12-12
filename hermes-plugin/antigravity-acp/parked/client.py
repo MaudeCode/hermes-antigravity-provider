@@ -385,6 +385,7 @@ def _registry(
     base_env: Mapping[str, str] | None = None,
     source_env: Mapping[str, str] | None = None,
     discovery_key: ModelsKey | None = None,
+    prewarm_on_create: bool = True,
 ) -> Registry:
     resolved_owner = (
         owner_home
@@ -424,6 +425,7 @@ def _registry(
                 resume_store_path=resume_store,
                 resume_scope=resume_scope,
                 prewarm_enabled=not mux,
+                prewarm_on_create=prewarm_on_create,
                 # HAP-15: native agy boots its backend on the first session/new and leaks no per-session child.
                 prewarm_session_probe=native,
                 default_max_sessions=NATIVE_AGY_MAX_SESSIONS_PER_CONN if native else MAX_SESSIONS_PER_CONN,
@@ -444,13 +446,18 @@ def _registry(
         return reg
 
 
-def _turn_registry(command: str, args: Sequence[str], raw_env: Mapping[str, str]) -> tuple[Registry, dict[str, str]]:
+def _turn_registry(
+    command: str, args: Sequence[str], raw_env: dict[str, str], *,
+    discovery_env: tuple[str, str, dict[str, str]] | None = None,
+) -> tuple[Registry, dict[str, str]]:
     """The registry a turn of the resolved launch opens, and the turn's profile env.
 
-    Shared by turns and :func:`prewarm_standby`, so a pre-warmed standby sits under the exact key
-    the first turn looks up.
+    Discovery supplies the first standby itself, under the same key a turn looks up.
     """
-    raw_env, owner_home, isolated_home, child_env = _capture_turn_env(command=command, args=args, raw_env=raw_env)
+    if discovery_env is None:
+        raw_env, owner_home, isolated_home, child_env = _capture_turn_env(command=command, args=args, raw_env=raw_env)
+    else:
+        owner_home, isolated_home, child_env = discovery_env
     discovery_key = models_key(owner_home, isolated_home, command, args)  # what discover_models() looks up
     # The registry key and resume scope include these effective args.
     args = _with_native_agy_profile(
@@ -459,9 +466,19 @@ def _turn_registry(command: str, args: Sequence[str], raw_env: Mapping[str, str]
     )
     registry = _registry(
         command, args, owner_home=owner_home, isolated_home=isolated_home, base_env=child_env, source_env=raw_env,
-        discovery_key=discovery_key,
+        discovery_key=discovery_key, prewarm_on_create=discovery_env is None,
     )
     return registry, raw_env
+
+
+def can_prewarm_standby(command: str, args: Sequence[str], env: Mapping[str, str]) -> bool:
+    """Whether this resolved launcher can supply a standby for the next turn."""
+    return (
+        not _acp_launch_is_mux(command, args)
+        and _plugin_config.launcher_installed(command)
+        and not _installs_native_agy(command, env)
+        and standby_target(env) > 0
+    )
 
 
 def prewarm_standby(
@@ -476,14 +493,8 @@ def prewarm_standby(
     try:
         env = dict(raw_env) if raw_env is not None else _profile_raw_env()
         command, launch_args = _plugin_config.resolve_launch(command, args, explicit=explicit, source_env=env)
-        if (
-            _acp_launch_is_mux(command, launch_args)
-            or not _plugin_config.launcher_installed(command)
-            or _installs_native_agy(command, env)
-            or standby_target(env) <= 0
-        ):
-            return
-        _turn_registry(command, launch_args, env)[0].schedule_prewarm()
+        if can_prewarm_standby(command, launch_args, env):
+            _turn_registry(command, launch_args, env)[0].schedule_prewarm()
     except Exception as exc:  # noqa: BLE001 - pre-warming is best effort; the first turn spawns cold
         logger.warning("acp-mcp: standby pre-warm skipped: %s: %s", type(exc).__name__, exc)
 

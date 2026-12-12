@@ -29,7 +29,9 @@ from .client import (
     _default_official_command,
     _discovery_ttl,
     _profile_raw_env,
+    _turn_registry,
     cached_models,
+    can_prewarm_standby,
     models_key,
     prewarm_standby,
     remember_models,
@@ -160,12 +162,18 @@ class AntigravityAcpMcpProfile(ProviderProfile):
         if cached is not None:
             return cached
         try:
+            if can_prewarm_standby(launcher_command, launcher_args, raw_env):
+                registry, _ = _turn_registry(
+                    launcher_command, launcher_args, raw_env, discovery_env=(owner_home, isolated_home, child_env)
+                )
+                return registry.discover_models()
+
             from .acp_connection import AcpConnection
 
             with tempfile.TemporaryDirectory(prefix="hermes-acp-discover-") as discover_cwd:
                 conn = AcpConnection(launcher_command, list(launcher_args), discover_cwd, base_env=child_env)
-                conn.start()
                 try:
+                    conn.start()
                     conn.initialize(timeout=60.0)
                     sess = conn.request("session/new", {"cwd": conn.cwd, "mcpServers": []}, timeout=90.0)
                     sid = str(sess.get("sessionId") or "") if isinstance(sess, dict) else ""
@@ -175,12 +183,7 @@ class AntigravityAcpMcpProfile(ProviderProfile):
                     conn.close()
         except Exception:  # noqa: BLE001 - discovery failure must fail closed, never fake a picker
             return None
-        rows = remember_models(cache_key, sess)
-        if not rows:
-            return None
-        # HAP-13: the launcher just answered, so warm the first chat's child now.
-        prewarm_standby(self.process_command, self.process_args, raw_env=raw_env)
-        return rows
+        return remember_models(cache_key, sess) or None
 
     def fetch_models(self, *, api_key: str | None = None, base_url: str | None = None,
                      timeout: float = 8.0) -> list[str] | None:
